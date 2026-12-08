@@ -28,19 +28,28 @@ on:
         description: trunk branch name for the repo (e.g., master, main, trunk, ...)
         required: true
         type: string
+
       result:
         description: result branch name, defaults to `customisation-<builduser>-<stable>`
         required: true
         type: string
+
       stable:
-        description: stable release branch name, defaults to `<trunk>` for builds on current upstream 
+        description: stable release branch name, defaults to `<trunk>` for builds on current upstream
         required: false
         type: string
+
       branding_overlay:
         description: Branding overlay branch merged after all customisation PRs
         required: false
         type: string
         default: nmc/branding-overlay
+
+      enable_branding_overlay:
+        description: Enable branding overlay for local development
+        required: false
+        type: boolean
+        default: false
       
 
 jobs:
@@ -227,7 +236,7 @@ jobs:
           fi
       - name: Merge branding overlay
         id: brandingmerge
-        if: ${{ success() && steps.custommerge.outcome == 'success' }}
+        if: ${{ success() && steps.custommerge.outcome == 'success' && inputs.enable_branding_overlay }}
         run: |
           set -e
 
