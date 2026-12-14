@@ -1,23 +1,23 @@
 ###
 # SPDX-License-Identifier: AGPL-3.0
 #
-# Author: Bernd rederlechner <bernd.rederlechner@t-systems.com
+# Author: Bernd Rederlechner <bernd.rederlechner@t-systems.com>
 #
-# Run a customisation build for the "Master/Backport" customisation strategy
+# Run a customisation build for the Master/Backport strategy.
 #
-# Make sure to start the workflow manually on 'master'
-# The workflow builds your personal customisation branch:
-# Stable builds: `customisation-<github.actor>-nmc/<stable version>`
-# master builds: `customisation-<github.actor>-master`
-# For a pure check run, you can set the INPUT variable PUSH_RESULT to false.
+# Trunk builds:
+#   Merge customisations targeting the trunk branch.
 #
-# !!! ATTENTION !!! The build will have strange side effects and is effectively
-# unusable if started on an already used customisation branch. MAKE SURE YOU DELETE
-# THE customisation- branch BEFORE BUILD !!!
-# 
-# For details about Nextcloud workflows: https://github.com/nextcloud/.github
+# Stable builds:
+#   Prefer matching backports targeting the stable branch.
+#   Rebase trunk customisations if no matching backport exists.
 #
-# Test call: act --container-architecture linux/amd64 --secret-file ../secrets.env --env-file ../nmc-master-build.env -j build-custom-stable
+# Existing assembly branches are protected by default.
+# Only complete and successful assemblies are pushed.
+#
+# Customisations are processed in deterministic order.
+# Base and PR commit SHAs are recorded for release traceability.
+#
 
 name: MCLOUD assembly (custom PRs)
 
@@ -25,310 +25,839 @@ on:
   workflow_call:
     inputs:
       trunk:
-        description: trunk branch name for the repo (e.g., master, main, trunk, ...)
+        description: Trunk branch name for the repository
         required: true
         type: string
+
       result:
-        description: result branch name, defaults to `customisation-<builduser>-<stable>`
+        description: Result branch name for the customisation assembly
         required: true
         type: string
+
       stable:
-        description: stable release branch name, defaults to `<trunk>` for builds on current upstream 
+        description: Stable release branch, defaults to trunk
         required: false
         type: string
-      
+
+      replace_existing:
+        description: Allow replacement of an existing development assembly
+        required: false
+        type: boolean
+        default: false
+
+      push_result:
+        description: Push the successful assembly to the repository
+        required: false
+        type: boolean
+        default: true
+
+    outputs:
+      base_sha:
+        description: Exact upstream base commit used for the assembly
+        value: ${{ jobs.assemble-custom.outputs.base_sha }}
+
+      assembly_sha:
+        description: Commit SHA of the completed assembly
+        value: ${{ jobs.assemble-custom.outputs.assembly_sha }}
+
+      customisations:
+        description: JSON list of merged customisations and source commits
+        value: ${{ jobs.assemble-custom.outputs.customisations }}
+
+      pushed:
+        description: Whether the assembly was pushed to the repository
+        value: ${{ jobs.assemble-custom.outputs.pushed }}
 
 jobs:
   assemble-custom:
     runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+      pull-requests: read
+
+    outputs:
+      base_sha: ${{ steps.prepare.outputs.base_sha }}
+      assembly_sha: ${{ steps.custommerge.outputs.assembly_sha }}
+      customisations: ${{ steps.custommerge.outputs.customisations }}
+      pushed: ${{ steps.pushcustomisation.outputs.pushed }}
+
     env:
-      CUSTOM_REPO:   ${{ github.repository }}
-      FETCH_DEPTH:   0
-      TARGET_TRUNK:  ${{ inputs.trunk }}
+      CUSTOM_REPO: ${{ github.repository }}
+      TARGET_TRUNK: ${{ inputs.trunk }}
       TARGET_STABLE: ${{ inputs.stable || inputs.trunk }}
-      BUILD_USER:    ${{ github.actor }}
-      BUILD_EMAIL:   ${{ github.actor }}@users.noreply.github.com
-      BUILD_TOKEN:   ${{ secrets.GITHUB_TOKEN }}
-      CUSTOM_BRANCH: ${{ inputs.result }} 
+
+      BUILD_USER: ${{ github.actor }}
+      BUILD_EMAIL: ${{ github.actor }}@users.noreply.github.com
+      BUILD_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      CUSTOM_BRANCH: ${{ inputs.result }}
+      REPLACE_EXISTING: ${{ inputs.replace_existing }}
+      PUSH_RESULT: ${{ inputs.push_result }}
+
     steps:
-      - name: Assembly preparation
-        run: |
-          if [ "$TARGET_TRUNK" = "$TARGET_STABLE" ]; then
-              echo ::notice::"TRUNK build '${{ env.TARGET_STABLE }}' -> '${{ env.CUSTOM_BRANCH }}'"
-              echo "** TRUNK build for '${{ env.TARGET_STABLE }}' -> '${{ env.CUSTOM_BRANCH }}' **" >> $GITHUB_STEP_SUMMARY
-              echo ::output name=buildtype::trunk
-          else
-              echo ::notice::"BACKPORT build for '${{ env.TARGET_STABLE }}' -> '${{ env.CUSTOM_BRANCH }}'"
-              echo "** BACKPORT build for '${{ env.TARGET_STABLE }}' -> '${{ env.CUSTOM_BRANCH }}' **" >> $GITHUB_STEP_SUMMARY
-              echo ::output name=buildtype::stable
-          fi
 
-      - name: "Find customisation candidates"
-        uses: octokit/graphql-action@v2.x
-        id: find_customisations
-        env:
-          GITHUB_TOKEN: ${{ env.BUILD_TOKEN }}
-        with:
-          query: |
-            query findCustomisations($searchexpr: String!) {
-              search(query: $searchexpr, type: ISSUE, first: 100) {
-                edges {
-                  node {
-                    ... on PullRequest {
-                      state
-                      number
-                      title
-                      baseRefName
-                      headRefName
-                      mergeable
-                      isDraft
-                      url
-                    }
-                  }
-                }
-              }
-            }
-          searchexpr: "type:pr state:open repo:${{ env.CUSTOM_REPO }} base:${{ env.TARGET_TRUNK }} base:${{ env.TARGET_STABLE }} label:custom label:build-ready"
-          # note that the search has OR semantice for `base:`, but AND semantics for `label:` !
-          # see: https://docs.github.com/en/search-github/searching-on-github/searching-issues-and-pull-requests#search-by-label      
-      - name: Filter search result
-        id: customisations
-        run: |
-          pulls="$(echo '${{ steps.find_customisations.outputs.data }}' | jq -s '.[].search.edges | map(.node) | sort_by(.headRefName)')"
-          echo pulls=$pulls >> $GITHUB_OUTPUT
+      ###
+      # Prepare assembly
+      #
 
-      - name: Picking backports
-        id: pickbackports
-        uses: actions/github-script@v6
-        env:
-          customisations: ${{ steps.customisations.outputs.pulls }}
-          target_trunk: ${{ env.TARGET_TRUNK }}
-          target_stable: ${{ env.TARGET_STABLE }}
-        with:
-          script: |
-            const customisations = JSON.parse(process.env.customisations);
-            const target_trunk   = process.env.target_trunk;
-            const target_stable  = process.env.target_stable;
-
-            function shuffleArray(array) {
-                return array.reduce((acc, current, index) => {
-                        const randomIndex = Math.floor(Math.random() * (index + 1));
-                        [acc[index], acc[randomIndex]] = [acc[randomIndex], acc[index]];
-                        return acc;
-                    }, [...array]);
-            }
-
-            function isBackport(pr) {
-                return ( pr.baseRefName === target_stable );
-            }
-
-            function isTrunk(pr) {
-                return ( pr.baseRefName === target_trunk );
-            }
-
-            var backports = customisations.filter(isBackport);
-            var trunkparts = customisations.filter(isTrunk);
-
-            function backportForTrunk(trunk) {
-                backport = backports.find(function (port) {
-                    return (( port.baseRefName === target_stable ) &&
-                            ( trunk.baseRefName === target_trunk ) && 
-                            ( port.headRefName.startsWith( 'backport' )) &&
-                            ( port.headRefName.includes( trunk.headRefName )));
-                });
-                return (backport !== undefined) ? backport : trunk;
-            }
-
-            var nonUniqueBuildParts = trunkparts.map(backportForTrunk).concat(backports);
-            var buildparts = [...new Set(nonUniqueBuildParts)];
-            var newerparts = trunkparts.filter(function(part) {
-                return !buildparts.includes(part);
-            });
-
-            core.setOutput('buildparts', JSON.stringify(shuffleArray(buildparts)) );
-            core.setOutput('newerparts', JSON.stringify(shuffleArray(newerparts)) );
-            return "";            
-
-      # identify non-mergeable branches and exclude them from build
-      - name: Check mergeability
-        id: checkmergeable
-        uses: actions/github-script@v6
-        env:
-          buildparts: ${{ steps.pickbackports.outputs.buildparts }}
-        with:
-          script: |
-            const buildparts = JSON.parse(process.env.buildparts);
-            var   mergeableparts = [];
-            result = 0;
-            buildparts.forEach( (buildpart) => {
-                if ( buildpart.mergeable === 'MERGEABLE' ) {
-                   mergeableparts.push(buildpart);
-                } else {
-                   notMergeableError=`${buildpart.mergeable} PRstate, skip \"#${buildpart.number} ${buildpart.title}!\"`
-                   core.error(notMergeableError);
-                   core.summary.addRaw(":interrobang: " + notMergeableError, true).write();
-                   result++;
-                }
-            });
-            core.setOutput('mergeableparts', JSON.stringify(mergeableparts) );
-            if (result > 0) {
-                core.setFailed(result + " PRs not ready, skipped.");
-            }
-            return result;
-
-      - name: Checkout build repo
+      - name: Checkout upstream base
         id: checkout
-        if: ${{ success() || failure() && steps.checkmergeable.outcome == 'failure' }}
-        uses: actions/checkout@v3
+        uses: actions/checkout@v6
         with:
           repository: ${{ env.CUSTOM_REPO }}
-          ref: ${{ env.TARGET_STABLE }}
-          fetch-depth: ${{ env.FETCH_DEPTH }}
+          ref: refs/heads/${{ env.TARGET_STABLE }}
+          fetch-depth: 0
           token: ${{ env.BUILD_TOKEN }}
 
-      # this works also with TARGET_STABLE as a branch OR tag
-      - name: Prepare trunk build branch
-        id: createcustombranch
-        if: ${{ success() || failure() && steps.checkout.outcome == 'success' }}
+      - name: Assembly preparation
+        id: prepare
         run: |
-          if git ls-remote --exit-code --heads origin "$CUSTOM_BRANCH" >/dev/null 2>&1; then
-              # make sure that customisation output branch is fresh
-              echo "Branch $CUSTOM_BRANCH exists upstream. Deleting..."
-              git push origin --delete "$CUSTOM_BRANCH"
-          fi
-          git checkout -b $CUSTOM_BRANCH $TARGET_STABLE
+          set -euo pipefail
 
-      #- name: Detect obsolete backport candidates
-      #  id: checkobsolete
-      #  run: |
-      #    git checkout $CUSTOM_BRANCH
-      #    result=0
-      #    newerparts=$(echo '${{ steps.pickbackports.outputs.newerparts }}' | jq -r '.[]')
-      #    for newerpart in "$newerparts"
-      #    do
-      #        merge_result=0
-      #        head=$(echo "$newerpart" | jq -r '.headRefName')
-      #        base=$(echo "$newerpart" | jq -r '.baseRefName')        
-      #        title=$(echo "$newerpart" | jq -r '.title')
-      #        prnr=$(echo "$newerpart" | jq -r '.number')
-      #    done
+          git config user.name "$BUILD_USER"
+          git config user.email "$BUILD_EMAIL"
 
-      - name: Merge customisations
-        id: custommerge
-        if: ${{ success() || failure() && steps.createcustombranch.outcome == 'success' }}
-        run: |
-          function tmp_rebase {
-              branch=$1
-              base=$2
-              prnr=$3
-              title=$4
-              copybranch=$branch-$GITHUB_RUN_ID
-
-              declare -i result=0
-
-              git checkout $base
-              git checkout $branch
-              git branch --copy $branch $copybranch
-
-              echo ::debug::"REBASE-$base #$prnr $copybranch"
-              git checkout $CUSTOM_BRANCH
-              git rebase --merge --onto $CUSTOM_BRANCH --fork-point $base $copybranch
-              result=$?
-              if [ $result = 0 ]; then
-                  # if rebase is successful, the final merge must be able to fast-forward
-                  echo ::debug::"FF-MERGE-$base #$prnr $copybranch"
-                  # HEAD has moved so checkout again to savely start merge from CUSTOM_BRANCH HEAD
-                  git checkout $CUSTOM_BRANCH
-                  git merge --ff-only --commit  -m "Rebase-FF-Merge #$prnr $title" $copybranch
-                  result=$?
-                  echo ":white_check_mark: REBASE_MERGE #${prnr} ${head}(type: ${base}): ${title}!" >> $GITHUB_STEP_SUMMARY
-              else
-                  git checkout $CUSTOM_BRANCH
-                  git diff --diff-filter=U
-                  echo ::error::"FAILED REBASE_MERGE #${prnr} ${head}(type: ${base}): ${title}!"
-                  echo ":no_entry_sign: REBASE_MERGE #${prnr} ${head}(type: ${base}): ${title}!" >> $GITHUB_STEP_SUMMARY
-                  git rebase --abort
-              fi
-
-              git checkout $base
-              git branch -D $copybranch
-              return $result
-          }
-        
-          function merge {
-              branch=$1
-              base=$2
-              prnr=$3
-              title=$4
-
-              declare -i result=0
-
-              # git fetch origin $branch
-              git checkout $base
-              git checkout $branch
-              git checkout $CUSTOM_BRANCH
-
-              echo ::debug::"MERGE-$base #$prnr $branch"
-              # do test merge first
-              git merge --commit -m "Merge #$prnr $title" $branch
-              result=$?
-              if [ $result != 0 ]; then
-                  git diff --diff-filter=U
-                  echo ::error::"FAILED DIRECT_MERGE #${prnr} ${head}(type: ${base}): ${title}!"
-                  echo ":no_entry_sign: DIRECT_MERGE #${prnr} ${head}(type: ${base}): ${title}!" >> $GITHUB_STEP_SUMMARY
-                  git merge --abort
-                  return $result
-              else
-                  echo ":white_check_mark: DIRECT_MERGE #${prnr} ${head}(type: ${base}): ${title}!" >> $GITHUB_STEP_SUMMARY
-              fi
-              return 0
-          }
-
-          # some settings are mandatory for commits
-          git config user.name $BUILD_USER
-          git config user.email $BUILD_EMAIL
-          #avoid some spoiling warnings
           git config merge.verbosity 1
           git config advice.skippedCherryPicks false
 
-          # start merging/rebasing
-          # disable fast-fail as we always want to process all PR
-          set +e
-          failed=0
-          mresult=0
-          buildtype='${{ steps.createcustombranch.outputs.buildtype }}'
-          while IFS= read -r mergepull; do
-              head=$(echo "$mergepull" | jq -r '.headRefName')
-              base=$(echo "$mergepull" | jq -r '.baseRefName')        
-              title=$(echo "$mergepull" | jq -r '.title')
-              prnr=$(echo "$mergepull" | jq -r '.number')
-              echo ::group::"$head(type:$base) >>> '${{ env.CUSTOM_BRANCH }}'"
-              # same behavior used for buildtypes tags and stable
-              # stable implements backport picking
-              if [ "$base" = "$TARGET_STABLE" ]; then
-                  # backports are rooted at the same point as the customisation branch - merge
-                  merge "$head" "$base" "$prnr" "$title"
-                  mresult=$?
-              else
-                  # trunk customisations must be non-invasively rebased first
-                  tmp_rebase "$head" "$base" "$prnr" "$title"
-                  mresult=$?
-              fi
-              echo ::endgroup::
-              if [ $mresult != 0 ]; then
-                  ((failed++))
-              fi
-              echo ::debug::Failed $failed
-          done < <(echo '${{ steps.checkmergeable.outputs.mergeableparts }}' | jq -c -r '.[] | @json')
-          echo ::debug::Failed $failed
-          set -e
-          if ((failed>0)); then
-              exit 1  
+          git check-ref-format "refs/heads/$TARGET_TRUNK"
+          git check-ref-format "refs/heads/$TARGET_STABLE"
+          git check-ref-format "refs/heads/$CUSTOM_BRANCH"
+
+          if [ "$CUSTOM_BRANCH" = "$TARGET_TRUNK" ] ||
+             [ "$CUSTOM_BRANCH" = "$TARGET_STABLE" ]; then
+              echo "::error::Assembly branch must not be an upstream branch"
+              exit 1
           fi
 
-### PUSH result (optional)
+          BASE_SHA=$(git rev-parse HEAD)
+
+          if [ "$TARGET_TRUNK" = "$TARGET_STABLE" ]; then
+              TRUNK_SHA="$BASE_SHA"
+              BUILD_TYPE="trunk"
+          else
+              TRUNK_SHA=$(git rev-parse \
+                "refs/remotes/origin/$TARGET_TRUNK")
+
+              BUILD_TYPE="stable"
+          fi
+
+          echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
+          echo "TRUNK_SHA=$TRUNK_SHA" >> "$GITHUB_ENV"
+          echo "BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
+
+          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "trunk_sha=$TRUNK_SHA" >> "$GITHUB_OUTPUT"
+
+          echo "Build type: $BUILD_TYPE"
+          echo "Trunk branch: $TARGET_TRUNK"
+          echo "Target branch: $TARGET_STABLE"
+          echo "Assembly branch: $CUSTOM_BRANCH"
+          echo "Base SHA: $BASE_SHA"
+          echo "Trunk SHA: $TRUNK_SHA"
+
+          {
+              echo "## MagentaCLOUD customisation assembly"
+              echo ""
+              echo "| Parameter | Value |"
+              echo "|---|---|"
+              echo "| Build type | $BUILD_TYPE |"
+              echo "| Trunk branch | $TARGET_TRUNK |"
+              echo "| Target branch | $TARGET_STABLE |"
+              echo "| Assembly branch | $CUSTOM_BRANCH |"
+              echo "| Base commit | $BASE_SHA |"
+              echo "| Trunk commit | $TRUNK_SHA |"
+              echo "| Replace existing | $REPLACE_EXISTING |"
+              echo "| Push result | $PUSH_RESULT |"
+              echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      ###
+      # Protect existing assembly branches.
+      #
+      # Never delete an existing remote branch before building.
+      # Development assemblies may explicitly be replaced after
+      # the new assembly has completed successfully.
+      #
+
+      - name: Check existing assembly branch
+        id: check_existing
+        run: |
+          set -euo pipefail
+
+          REMOTE_REF="refs/heads/$CUSTOM_BRANCH"
+          EXISTING_SHA=""
+
+          if [ "$PUSH_RESULT" = "true" ]; then
+
+              if REMOTE_RESULT=$(git ls-remote \
+                  --exit-code \
+                  --refs \
+                  origin \
+                  "$REMOTE_REF"); then
+
+                  EXISTING_SHA=$(printf '%s\n' "$REMOTE_RESULT" \
+                    | cut -f 1)
+
+                  echo "Existing assembly SHA: $EXISTING_SHA"
+
+                  if [ "$REPLACE_EXISTING" != "true" ]; then
+                      echo "::error::Assembly branch '$CUSTOM_BRANCH' already exists"
+                      echo "::error::Use a new release increment or explicitly allow replacement"
+                      exit 1
+                  fi
+
+                  echo "::warning::Existing assembly will be replaced only after a successful build"
+
+              else
+                  result=$?
+
+                  if [ "$result" -ne 2 ]; then
+                      echo "::error::Unable to check existing assembly branch"
+                      exit "$result"
+                  fi
+              fi
+
+          else
+              echo "Check-only build. No remote branch will be modified."
+          fi
+
+          echo "EXISTING_SHA=$EXISTING_SHA" >> "$GITHUB_ENV"
+
+      ###
+      # Find customisation candidates and select backports.
+      #
+      # Use the paginated Pull Requests REST API instead of
+      # the previous GraphQL search limited to 100 results.
+      #
+
+      - name: Find customisation candidates and select backports
+        id: customisations
+        uses: actions/github-script@v8
+        with:
+          github-token: ${{ env.BUILD_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+
+            const { owner, repo } = context.repo;
+
+            const trunk = process.env.TARGET_TRUNK;
+            const stable = process.env.TARGET_STABLE;
+
+            const baseSha = process.env.BASE_SHA;
+            const trunkSha = process.env.TRUNK_SHA;
+
+            const isTrunkBuild = trunk === stable;
+
+            const requiredLabels = [
+                'custom',
+                'build-ready'
+            ];
+
+            function isBuildReady(pr) {
+                const labels = pr.labels.map(
+                    label => label.name.toLowerCase()
+                );
+
+                return requiredLabels.every(
+                    label => labels.includes(label)
+                );
+            }
+
+            async function getCandidates(base) {
+                const pulls = await github.paginate(
+                    github.rest.pulls.list,
+                    {
+                        owner,
+                        repo,
+                        state: 'open',
+                        base,
+                        per_page: 100
+                    }
+                );
+
+                return pulls
+                    .filter(isBuildReady)
+                    .map(pr => ({
+                        number: pr.number,
+                        title: pr.title,
+                        head: pr.head.ref,
+                        base: pr.base.ref,
+                        sha: pr.head.sha,
+                        url: pr.html_url
+                    }));
+            }
+
+            function compareBranches(a, b) {
+                if (a.head < b.head) {
+                    return -1;
+                }
+
+                if (a.head > b.head) {
+                    return 1;
+                }
+
+                return a.number - b.number;
+            }
+
+            const trunkParts = await getCandidates(trunk);
+
+            const stableParts = isTrunkBuild
+                ? []
+                : await getCandidates(stable);
+
+            core.info(
+                `Trunk customisations: ${trunkParts.length}`
+            );
+
+            core.info(
+                `Stable customisations: ${stableParts.length}`
+            );
+
+            const selected = new Map();
+            const assignedBackports = new Map();
+
+            function select(pr) {
+                selected.set(pr.number, {
+                    ...pr,
+                    mode: pr.base === stable
+                        ? 'merge'
+                        : 'rebase'
+                });
+            }
+
+            if (isTrunkBuild) {
+
+                trunkParts.forEach(select);
+
+            } else {
+
+                for (const trunkPart of trunkParts) {
+
+                    const prefix = `backport/${trunkPart.head}`;
+
+                    // Match complete branch name components,
+                    // not arbitrary substrings.
+                    const matchingBackports = stableParts.filter(
+                        port =>
+                            port.head === prefix ||
+                            port.head.startsWith(`${prefix}/`)
+                    );
+
+                    if (matchingBackports.length > 1) {
+                        throw new Error(
+                            `Multiple backports found for ` +
+                            `#${trunkPart.number} ${trunkPart.head}: ` +
+                            matchingBackports
+                                .map(port => port.head)
+                                .join(', ')
+                        );
+                    }
+
+                    if (matchingBackports.length === 1) {
+
+                        const backport = matchingBackports[0];
+
+                        if (assignedBackports.has(backport.number)) {
+                            throw new Error(
+                                `Backport #${backport.number} ` +
+                                `matches multiple trunk customisations`
+                            );
+                        }
+
+                        assignedBackports.set(
+                            backport.number,
+                            trunkPart.number
+                        );
+
+                        core.info(
+                            `Using backport #${backport.number} ` +
+                            `instead of trunk PR #${trunkPart.number}`
+                        );
+
+                        select(backport);
+
+                    } else {
+
+                        core.info(
+                            `No backport for #${trunkPart.number}. ` +
+                            `Trunk customisation will be rebased.`
+                        );
+
+                        select(trunkPart);
+                    }
+                }
+
+                // Include stable-only customisations and
+                // backports without a matching open trunk PR.
+                stableParts.forEach(select);
+            }
+
+            const buildParts = [...selected.values()]
+                .sort(compareBranches);
+
+            // Check mergeability and pin the selected commits.
+            const wait = ms =>
+                new Promise(resolve => setTimeout(resolve, ms));
+
+            async function checkPull(part) {
+
+                for (let attempt = 1; attempt <= 6; attempt++) {
+
+                    const { data: pr } =
+                        await github.rest.pulls.get({
+                            owner,
+                            repo,
+                            pull_number: part.number
+                        });
+
+                    if (pr.state !== 'open') {
+                        return 'Pull request is no longer open';
+                    }
+
+                    if (!isBuildReady(pr)) {
+                        return 'Required build labels have changed';
+                    }
+
+                    if (pr.draft) {
+                        return 'Pull request is still a draft';
+                    }
+
+                    if (
+                        pr.head.sha !== part.sha ||
+                        pr.head.ref !== part.head ||
+                        pr.base.ref !== part.base
+                    ) {
+                        return 'Pull request changed during assembly preparation';
+                    }
+
+                    const expectedBaseSha = part.base === stable
+                        ? baseSha
+                        : trunkSha;
+
+                    if (pr.base.sha !== expectedBaseSha) {
+                        return 'Upstream base changed during assembly preparation';
+                    }
+
+                    if (pr.mergeable === true) {
+                        return null;
+                    }
+
+                    if (pr.mergeable === false) {
+                        return 'Pull request is not mergeable';
+                    }
+
+                    if (attempt < 6) {
+                        core.info(
+                            `Waiting for mergeability of #${part.number} ` +
+                            `(${attempt}/6)`
+                        );
+
+                        await wait(3000);
+                    }
+                }
+
+                return 'Mergeability remains unknown';
+            }
+
+            const plan = [];
+
+            for (const part of buildParts) {
+
+                const reason = await checkPull(part);
+
+                plan.push({
+                    ...part,
+                    ready: reason === null,
+                    reason
+                });
+
+                if (reason !== null) {
+                    core.warning(
+                        `#${part.number} ${part.head}: ${reason}`
+                    );
+                }
+            }
+
+            const planFile = path.join(
+                process.env.RUNNER_TEMP,
+                'nmc-customisations.json'
+            );
+
+            fs.writeFileSync(
+                planFile,
+                JSON.stringify(plan, null, 2)
+            );
+
+            core.info(
+                `Selected ${plan.length} customisations`
+            );
+
+            core.info(
+                JSON.stringify(plan, null, 2)
+            );
+
+            const rows = [
+                [
+                    { data: 'PR', header: true },
+                    { data: 'Branch', header: true },
+                    { data: 'Mode', header: true },
+                    { data: 'Source SHA', header: true },
+                    { data: 'Status', header: true }
+                ],
+                ...plan.map(part => [
+                    `#${part.number}`,
+                    part.head,
+                    part.mode,
+                    part.sha,
+                    part.ready ? 'Ready' : part.reason
+                ])
+            ];
+
+            await core.summary
+                .addHeading('Selected customisations')
+                .addTable(rows)
+                .write();
+
+      ###
+      # Create local assembly branch.
+      #
+
+      - name: Prepare local assembly branch
+        id: createcustombranch
+        run: |
+          set -euo pipefail
+
+          git switch \
+            --create "$CUSTOM_BRANCH" \
+            "$BASE_SHA"
+
+          echo "Local assembly created from $BASE_SHA"
+
+      ###
+      # Merge and rebase customisations.
+      #
+      # Continue after recoverable conflicts so that all
+      # problematic customisations can be identified.
+      #
+      # Never publish an incomplete assembly.
+      #
+
+      - name: Merge customisations
+        id: custommerge
+        run: |
+          set -euo pipefail
+
+          PLAN_FILE="$RUNNER_TEMP/nmc-customisations.json"
+          PLAN_LINES="$RUNNER_TEMP/nmc-customisations.jsonl"
+
+          jq -c '.[]' "$PLAN_FILE" > "$PLAN_LINES"
+
+          failed=0
+          merged=0
+
+          function rollback {
+              local previous_sha="$1"
+
+              # Abort an active rebase before switching branches.
+              if [ -d "$(git rev-parse --git-path rebase-merge)" ] ||
+                 [ -d "$(git rev-parse --git-path rebase-apply)" ]; then
+
+                  git rebase --abort || return 1
+              fi
+
+              # Reset an unsuccessful merge on the assembly branch.
+              if git rev-parse \
+                  --verify \
+                  --quiet \
+                  MERGE_HEAD >/dev/null; then
+
+                  git merge --abort || return 1
+              fi
+
+              git switch "$CUSTOM_BRANCH" || return 1
+              git reset --hard "$previous_sha" || return 1
+          }
+
+          function merge_customisation {
+              local source_sha="$1"
+              local prnr="$2"
+              local title="$3"
+
+              git merge \
+                --commit \
+                -m "Merge #$prnr $title" \
+                "$source_sha"
+          }
+
+          function rebase_customisation {
+              local source_sha="$1"
+              local assembly_tip="$2"
+
+              local fork_point
+              local rebased_sha
+
+              # Identify the common history of the original
+              # trunk and the customisation source commit.
+              fork_point=$(git merge-base \
+                "$TRUNK_SHA" \
+                "$source_sha") || return 1
+
+              echo "Rebase fork point: $fork_point"
+
+              # Rebase a detached checkout instead of modifying
+              # the original customisation branch.
+              git switch \
+                --detach \
+                "$source_sha" || return 1
+
+              git -c rebase.updateRefs=false rebase \
+                --merge \
+                --no-fork-point \
+                --onto "$assembly_tip" \
+                "$fork_point" || return 1
+
+              rebased_sha=$(git rev-parse HEAD) || return 1
+
+              git switch "$CUSTOM_BRANCH" || return 1
+
+              git merge \
+                --ff-only \
+                "$rebased_sha" || return 1
+          }
+
+          {
+              echo "## Assembly results"
+              echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          while IFS= read -r mergepull; do
+
+              head=$(jq -r '.head' <<< "$mergepull")
+              base=$(jq -r '.base' <<< "$mergepull")
+              title=$(jq -r '.title' <<< "$mergepull")
+              prnr=$(jq -r '.number' <<< "$mergepull")
+              sha=$(jq -r '.sha' <<< "$mergepull")
+              mode=$(jq -r '.mode' <<< "$mergepull")
+              ready=$(jq -r '.ready' <<< "$mergepull")
+
+              echo "::group::#$prnr $head ($mode) >>> $CUSTOM_BRANCH"
+
+              echo "Source branch: $head"
+              echo "Base branch: $base"
+              echo "Source commit: $sha"
+
+              if [ "$ready" != "true" ]; then
+
+                  reason=$(jq -r '.reason' <<< "$mergepull")
+
+                  echo "::error::Skipping PR #$prnr: $reason"
+
+                  printf ':no_entry_sign: #%s %s — %s\n' \
+                    "$prnr" "$head" "$reason" \
+                    >> "$GITHUB_STEP_SUMMARY"
+
+                  failed=$((failed + 1))
+
+                  echo "::endgroup::"
+                  continue
+              fi
+
+              # Fetch the exact pull request head ref.
+              if ! git fetch \
+                  --no-tags \
+                  origin \
+                  "refs/pull/$prnr/head"; then
+
+                  echo "::error::Unable to fetch PR #$prnr"
+
+                  printf ':no_entry_sign: #%s %s — fetch failed\n' \
+                    "$prnr" "$head" \
+                    >> "$GITHUB_STEP_SUMMARY"
+
+                  failed=$((failed + 1))
+
+                  echo "::endgroup::"
+                  continue
+              fi
+
+              fetched_sha=$(git rev-parse FETCH_HEAD)
+
+              # Do not silently use newer commits if the PR
+              # has changed since candidate selection.
+              if [ "$fetched_sha" != "$sha" ]; then
+
+                  echo "::error::PR #$prnr changed during assembly"
+
+                  printf ':no_entry_sign: #%s %s — source SHA changed\n' \
+                    "$prnr" "$head" \
+                    >> "$GITHUB_STEP_SUMMARY"
+
+                  failed=$((failed + 1))
+
+                  echo "::endgroup::"
+                  continue
+              fi
+
+              git switch "$CUSTOM_BRANCH"
+
+              previous_sha=$(git rev-parse HEAD)
+
+              merge_result=0
+
+              if [ "$mode" = "merge" ]; then
+
+                  merge_customisation \
+                    "$sha" \
+                    "$prnr" \
+                    "$title" || merge_result=$?
+
+              elif [ "$mode" = "rebase" ]; then
+
+                  rebase_customisation \
+                    "$sha" \
+                    "$previous_sha" || merge_result=$?
+
+              else
+
+                  echo "::error::Unknown assembly mode '$mode'"
+                  merge_result=1
+              fi
+
+              if [ "$merge_result" -eq 0 ]; then
+
+                  echo "Successfully processed PR #$prnr"
+
+                  printf ':white_check_mark: #%s %s — %s\n' \
+                    "$prnr" "$head" "$mode" \
+                    >> "$GITHUB_STEP_SUMMARY"
+
+                  merged=$((merged + 1))
+
+              else
+
+                  echo "::error::Failed $mode for PR #$prnr: $title"
+
+                  echo "Conflicting files:"
+                  git diff --name-only --diff-filter=U || true
+                  git diff --diff-filter=U || true
+
+                  printf ':no_entry_sign: #%s %s — %s failed\n' \
+                    "$prnr" "$head" "$mode" \
+                    >> "$GITHUB_STEP_SUMMARY"
+
+                  failed=$((failed + 1))
+
+                  # Restore the previous successful assembly
+                  # before processing the next customisation.
+                  if ! rollback "$previous_sha"; then
+
+                      echo "::error::Unable to restore assembly after failure"
+                      exit 1
+                  fi
+              fi
+
+              echo "::endgroup::"
+
+          done < "$PLAN_LINES"
+
+          echo ""
+          echo "Successful customisations: $merged"
+          echo "Failed customisations: $failed"
+
+          {
+              echo ""
+              echo "| Assembly result | Count |"
+              echo "|---|---:|"
+              echo "| Successful customisations | $merged |"
+              echo "| Failed customisations | $failed |"
+              echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$failed" -gt 0 ]; then
+              echo "::error::$failed customisations failed"
+              echo "::error::Incomplete assembly will not be pushed"
+              exit 1
+          fi
+
+          if [ -n "$(git status --porcelain)" ]; then
+              echo "::error::Assembly working tree is not clean"
+              git status --short
+              exit 1
+          fi
+
+          ASSEMBLY_SHA=$(git rev-parse HEAD)
+
+          CUSTOMISATIONS=$(jq -c '
+              map({
+                  number,
+                  title,
+                  head,
+                  base,
+                  sha,
+                  mode
+              })
+          ' "$PLAN_FILE")
+
+          echo "assembly_sha=$ASSEMBLY_SHA" >> "$GITHUB_OUTPUT"
+          echo "customisations=$CUSTOMISATIONS" >> "$GITHUB_OUTPUT"
+
+          echo "Assembly completed successfully"
+          echo "Assembly SHA: $ASSEMBLY_SHA"
+
+          {
+              echo "## Completed assembly"
+              echo ""
+              echo "- Base commit: $BASE_SHA"
+              echo "- Assembly commit: $ASSEMBLY_SHA"
+              echo "- Customisations: $merged"
+              echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      ###
+      # Push completed assembly.
+      #
+      # Use an explicit force-with-lease expectation to protect
+      # against concurrent changes to the remote assembly.
+      #
+      # An empty expected SHA requires that the branch does
+      # not already exist.
+      #
+
       - name: Push '${{ env.CUSTOM_BRANCH }}'
         id: pushcustomisation
-        if: ${{ success() || failure() && steps.createcustombranch.outcome == 'success' }}
+        if: ${{ success() }}
         run: |
-          git push origin $CUSTOM_BRANCH
+          set -euo pipefail
+
+          if [ "$PUSH_RESULT" != "true" ]; then
+
+              echo "Check-only build. Assembly will not be pushed."
+              echo "pushed=false" >> "$GITHUB_OUTPUT"
+
+              echo "Assembly push: disabled" \
+                >> "$GITHUB_STEP_SUMMARY"
+
+              exit 0
+          fi
+
+          REMOTE_REF="refs/heads/$CUSTOM_BRANCH"
+
+          git push \
+            --force-with-lease="$REMOTE_REF:$EXISTING_SHA" \
+            origin \
+            "HEAD:$REMOTE_REF"
+
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+
+          echo "Successfully pushed $CUSTOM_BRANCH"
+
+          {
+              echo "## Assembly published"
+              echo ""
+              echo "- Branch: $CUSTOM_BRANCH"
+              echo "- Commit: $(git rev-parse HEAD)"
+              echo "- Result: Successfully pushed"
+          } >> "$GITHUB_STEP_SUMMARY"
