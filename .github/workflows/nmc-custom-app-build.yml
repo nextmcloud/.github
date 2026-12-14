@@ -1,7 +1,7 @@
 ###
 # SPDX-License-Identifier: AGPL-3.0
 #
-# Author: Bernd Rederlechner <bernd.rederlechner@t-systems.com
+# Author: Bernd Rederlechner <bernd.rederlechner@t-systems.com>
 #
 # Assemble a customisation for recent trunk or a stable branch
 # If trunk, no backports are considered. For stable, only the
@@ -30,7 +30,7 @@ on:
       prerelease:
         description: mark the package as pre-release
         required: false
-        type: string        
+        type: string
 
 env:
   CUSTOM_SERVER_EXCLUDES: |
@@ -54,7 +54,7 @@ env:
     babel.*
     webpack.*
     krankerl.toml
-    
+
   CUSTOM_TEST_EXCLUDES: |
     **/tests/
     **/cypress/
@@ -69,6 +69,7 @@ jobs:
       BUILD_EMAIL:   ${{ github.actor }}@users.noreply.github.com
       BUILD_TOKEN:   ${{ secrets.BUILD_TOKEN || secrets.GITHUB_TOKEN }}
       PHP_VERSION:   ${{ vars.PHP_VERSION || '8.1' }}
+
     steps:
       - name: Fetch custom assembly
         id: checkout_custom
@@ -89,13 +90,13 @@ jobs:
           echo "Release will be created from commit: $RELEASE_SHA"
 
       - name: Prepare GIT modifications
-        id:   prepare_git        
+        id: prepare_git
         run: |
           # set user in case commits are needed
           git config user.name $BUILD_USER
           git config user.email $BUILD_EMAIL
           git remote set-url origin http://no.such.host
-  
+
       ###
       # To keep src as close as possible to Nextcloud checked in
       # artefacts (and reduce size of patch diffs), the default
@@ -120,35 +121,159 @@ jobs:
         with:
           php-version: ${{ env.PHP_VERSION }}
           coverage: none
-  
+
       - name: Check composer.json
         id: check_composer
         uses: andstor/file-existence-action@v1
         with:
           files: "./composer.json"
-  
+
       - name: Install and build composer dependencies
         if: steps.check_composer.outputs.files_exists == 'true'
+        env:
+          APP_NAME: ${{ inputs.appname }}
         run: |
-          composer install --no-dev --no-interaction
-      
-          if php -r 'exit(isset(json_decode(file_get_contents("composer.json"), true)["extra"]["mozart"]) ? 0 : 1);'; then
+          if [ "$APP_NAME" = "user_oidc" ]; then
+
+            echo "Building user_oidc with Mozart recursion guard"
+
+            # Install production dependencies without triggering
+            # the upstream post-install scripts yet.
+            composer install \
+              --no-dev \
+              --no-interaction \
+              --no-scripts
+
+            # Install Mozart and its dependencies.
             composer bin all install --ansi
-      
-            if [ -x vendor/bin/mozart ]; then
-              vendor/bin/mozart compose
-            else
-              echo "Mozart config found, but vendor/bin/mozart is missing"
+
+            if [ ! -x vendor/bin/mozart ]; then
+              echo "ERROR: vendor/bin/mozart is missing"
               exit 1
             fi
-      
-            if composer run-script --list | grep -q '^fix-prefixed-aeskw-imports'; then
-              composer run fix-prefixed-aeskw-imports
+
+            # NMC workaround:
+            # JWT 4.3.x contains circular package dependencies.
+            # Mozart recursively loads package dependencies before
+            # performing its duplicate package detection.
+            #
+            # Prevent infinite recursion by skipping dependencies
+            # that are already being resolved.
+            #
+            # This patch affects only the temporary build tool.
+            # Remove it once Mozart supports circular dependencies.
+            php <<'PHP'
+          <?php
+
+          $file = 'vendor-bin/mozart/vendor/coenjacobs/mozart/src/PackageFinder.php';
+
+          if (!is_file($file)) {
+              throw new RuntimeException(
+                  'Mozart PackageFinder.php not found'
+              );
+          }
+
+          $source = file_get_contents($file);
+
+          if ($source === false) {
+              throw new RuntimeException(
+                  'Unable to read Mozart PackageFinder.php'
+              );
+          }
+
+          if (str_contains($source, '$nmcResolvingPackages')) {
+              echo "Mozart recursion guard already applied\n";
+              exit(0);
+          }
+
+          $search = '$package->loadDependencies($this);';
+
+          $replacement = <<<'PATCH'
+          static $nmcResolvingPackages = [];
+
+                  if (isset($nmcResolvingPackages[$slug])) {
+                      echo "Skipping circular Mozart dependency: "
+                          . $slug . PHP_EOL;
+                      return null;
+                  }
+
+                  $nmcResolvingPackages[$slug] = true;
+
+                  try {
+                      $package->loadDependencies($this);
+                  } finally {
+                      unset($nmcResolvingPackages[$slug]);
+                  }
+          PATCH;
+
+          $source = str_replace(
+              $search,
+              $replacement,
+              $source,
+              $count
+          );
+
+          if ($count !== 1) {
+              throw new RuntimeException(
+                  'Unexpected Mozart source. Cannot apply recursion guard.'
+              );
+          }
+
+          if (file_put_contents($file, $source) === false) {
+              throw new RuntimeException(
+                  'Unable to write patched Mozart PackageFinder.php'
+              );
+          }
+
+          echo "Mozart recursion guard successfully applied\n";
+          PHP
+
+            # Validate the patched PHP source.
+            php -l vendor-bin/mozart/vendor/coenjacobs/mozart/src/PackageFinder.php
+
+            # Run Mozart only once.
+            echo "Running Mozart compose"
+            vendor/bin/mozart compose
+
+            # Apply the official upstream namespace corrections.
+            # These must run AFTER Mozart.
+            if [ ! -f scripts/fix-vendor-namespaces.php ]; then
+              echo "ERROR: Upstream namespace fix script is missing"
+              exit 1
             fi
-      
-            composer dump-autoload
+
+            echo "Applying upstream vendor namespace fixes"
+            php scripts/fix-vendor-namespaces.php
+
+            # Regenerate production autoload configuration.
+            composer dump-autoload --no-dev
+
+            echo "user_oidc Composer dependency build completed"
+
           else
-            echo "No Mozart config found, skipping Mozart compose"
+
+            # Preserve the existing build process for other apps.
+            composer install --no-dev --no-interaction
+
+            if php -r 'exit(isset(json_decode(file_get_contents("composer.json"), true)["extra"]["mozart"]) ? 0 : 1);'; then
+              composer bin all install --ansi
+
+              if [ -x vendor/bin/mozart ]; then
+                vendor/bin/mozart compose
+              else
+                echo "Mozart config found, but vendor/bin/mozart is missing"
+                exit 1
+              fi
+
+              if composer run-script --list | grep -q '^fix-prefixed-aeskw-imports'; then
+                composer run fix-prefixed-aeskw-imports
+              fi
+
+              composer dump-autoload
+            else
+              echo "No Mozart config found, skipping Mozart compose"
+            fi
+
           fi
 
       # the node.js, npm install procedure is taken over from upstream Nextcloud
@@ -178,7 +303,6 @@ jobs:
         run: |
           npm ci
           npm run build --if-present
-
 
       # either default ignores or listed in .nextcloudignore
       - name: Clean files
@@ -278,4 +402,3 @@ jobs:
             } catch (error) {
               // ignore on cleanup
             }
-  
