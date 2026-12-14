@@ -433,18 +433,31 @@ jobs:
                         return 'Pull request changed during assembly preparation';
                     }
 
-                    const expectedBaseSha = part.base === stable
-                        ? baseSha
-                        : trunkSha;
-
-                    if (pr.base.sha !== expectedBaseSha) {
+                    // Trunk customisations are rebased onto the stable assembly.
+                    // GitHub mergeability against trunk is not relevant here.
+                    if (part.mode === 'rebase') {
+                        part.rebase_base_sha = pr.base.sha;
+                    
+                        core.info(
+                            `PR #${part.number}: Trunk customisation selected for rebase`
+                        );
+                    
+                        core.info(
+                            `PR #${part.number}: Rebase base SHA: ${pr.base.sha}`
+                        );
+                    
+                        return null;
+                    }
+                    
+                    // Direct merges must target the recorded upstream base.
+                    if (pr.base.sha !== baseSha) {
                         return 'Upstream base changed during assembly preparation';
                     }
-
+                    
                     if (pr.mergeable === true) {
                         return null;
                     }
-
+                    
                     if (pr.mergeable === false) {
                         return 'Pull request is not mergeable';
                     }
