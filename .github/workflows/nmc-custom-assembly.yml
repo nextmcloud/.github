@@ -18,6 +18,9 @@
 # Customisations are processed in deterministic order.
 # Base and PR commit SHAs are recorded for release traceability.
 #
+# Mergeability is determined by local Git operations against the
+# pinned assembly base rather than potentially outdated PR metadata.
+#
 
 name: MCLOUD assembly (custom PRs)
 
@@ -98,7 +101,7 @@ jobs:
     steps:
 
       ###
-      # Prepare assembly
+      # Prepare assembly.
       #
 
       - name: Checkout upstream base
@@ -112,6 +115,7 @@ jobs:
 
       - name: Assembly preparation
         id: prepare
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -125,8 +129,13 @@ jobs:
           git check-ref-format "refs/heads/$TARGET_STABLE"
           git check-ref-format "refs/heads/$CUSTOM_BRANCH"
 
+          git check-ref-format --branch "$TARGET_TRUNK" >/dev/null
+          git check-ref-format --branch "$TARGET_STABLE" >/dev/null
+          git check-ref-format --branch "$CUSTOM_BRANCH" >/dev/null
+
           if [ "$CUSTOM_BRANCH" = "$TARGET_TRUNK" ] ||
              [ "$CUSTOM_BRANCH" = "$TARGET_STABLE" ]; then
+
               echo "::error::Assembly branch must not be an upstream branch"
               exit 1
           fi
@@ -134,21 +143,28 @@ jobs:
           BASE_SHA=$(git rev-parse HEAD)
 
           if [ "$TARGET_TRUNK" = "$TARGET_STABLE" ]; then
+
               TRUNK_SHA="$BASE_SHA"
               BUILD_TYPE="trunk"
+
           else
+
               TRUNK_SHA=$(git rev-parse \
                 "refs/remotes/origin/$TARGET_TRUNK")
 
               BUILD_TYPE="stable"
           fi
 
-          echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
-          echo "TRUNK_SHA=$TRUNK_SHA" >> "$GITHUB_ENV"
-          echo "BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
+          {
+              echo "BASE_SHA=$BASE_SHA"
+              echo "TRUNK_SHA=$TRUNK_SHA"
+              echo "BUILD_TYPE=$BUILD_TYPE"
+          } >> "$GITHUB_ENV"
 
-          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
-          echo "trunk_sha=$TRUNK_SHA" >> "$GITHUB_OUTPUT"
+          {
+              echo "base_sha=$BASE_SHA"
+              echo "trunk_sha=$TRUNK_SHA"
+          } >> "$GITHUB_OUTPUT"
 
           echo "Build type: $BUILD_TYPE"
           echo "Trunk branch: $TARGET_TRUNK"
@@ -183,6 +199,7 @@ jobs:
 
       - name: Check existing assembly branch
         id: check_existing
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -198,28 +215,39 @@ jobs:
                   "$REMOTE_REF"); then
 
                   EXISTING_SHA=$(printf '%s\n' "$REMOTE_RESULT" \
-                    | cut -f 1)
+                    | awk -v ref="$REMOTE_REF" '$2 == ref { print $1 }')
+
+                  if [ -z "$EXISTING_SHA" ]; then
+                      echo "::error::Unable to resolve existing assembly branch"
+                      exit 1
+                  fi
 
                   echo "Existing assembly SHA: $EXISTING_SHA"
 
                   if [ "$REPLACE_EXISTING" != "true" ]; then
+
                       echo "::error::Assembly branch '$CUSTOM_BRANCH' already exists"
                       echo "::error::Use a new release increment or explicitly allow replacement"
+
                       exit 1
                   fi
 
                   echo "::warning::Existing assembly will be replaced only after a successful build"
 
               else
+
                   result=$?
 
                   if [ "$result" -ne 2 ]; then
+
                       echo "::error::Unable to check existing assembly branch"
+
                       exit "$result"
                   fi
               fi
 
           else
+
               echo "Check-only build. No remote branch will be modified."
           fi
 
@@ -230,6 +258,9 @@ jobs:
       #
       # Use the paginated Pull Requests REST API instead of
       # the previous GraphQL search limited to 100 results.
+      #
+      # Verify actual upstream branch references independently
+      # of the base SHA reported in individual pull requests.
       #
 
       - name: Find customisation candidates and select backports
@@ -256,7 +287,51 @@ jobs:
                 'build-ready'
             ];
 
+            /**
+             * Verify the actual remote branch reference.
+             *
+             * Pull request base SHAs are metadata and must not
+             * be used as the authoritative branch reference.
+             */
+            async function assertPinnedRef(branch, expectedSha) {
+
+                const { data: ref } =
+                    await github.rest.git.getRef({
+                        owner,
+                        repo,
+                        ref: `heads/${branch}`
+                    });
+
+                const actualSha = ref.object.sha;
+
+                core.info(
+                    `Checking upstream branch ${branch}`
+                );
+
+                core.info(
+                    `Expected SHA: ${expectedSha}`
+                );
+
+                core.info(
+                    `Actual SHA: ${actualSha}`
+                );
+
+                if (actualSha !== expectedSha) {
+
+                    throw new Error(
+                        `Upstream branch '${branch}' changed during assembly preparation. ` +
+                        `Expected ${expectedSha}, got ${actualSha}. ` +
+                        'Restart the workflow using the updated base.'
+                    );
+                }
+
+                core.info(
+                    `Upstream branch ${branch} is unchanged`
+                );
+            }
+
             function isBuildReady(pr) {
+
                 const labels = pr.labels.map(
                     label => label.name.toLowerCase()
                 );
@@ -267,6 +342,7 @@ jobs:
             }
 
             async function getCandidates(base) {
+
                 const pulls = await github.paginate(
                     github.rest.pulls.list,
                     {
@@ -291,6 +367,7 @@ jobs:
             }
 
             function compareBranches(a, b) {
+
                 if (a.head < b.head) {
                     return -1;
                 }
@@ -301,6 +378,10 @@ jobs:
 
                 return a.number - b.number;
             }
+
+            // Verify that the checked-out target branch is still
+            // the actual upstream branch before selecting PRs.
+            await assertPinnedRef(stable, baseSha);
 
             const trunkParts = await getCandidates(trunk);
 
@@ -320,6 +401,7 @@ jobs:
             const assignedBackports = new Map();
 
             function select(pr) {
+
                 selected.set(pr.number, {
                     ...pr,
                     mode: pr.base === stable
@@ -347,6 +429,7 @@ jobs:
                     );
 
                     if (matchingBackports.length > 1) {
+
                         throw new Error(
                             `Multiple backports found for ` +
                             `#${trunkPart.number} ${trunkPart.head}: ` +
@@ -361,6 +444,7 @@ jobs:
                         const backport = matchingBackports[0];
 
                         if (assignedBackports.has(backport.number)) {
+
                             throw new Error(
                                 `Backport #${backport.number} ` +
                                 `matches multiple trunk customisations`
@@ -398,81 +482,136 @@ jobs:
             const buildParts = [...selected.values()]
                 .sort(compareBranches);
 
-            // Check mergeability and pin the selected commits.
-            const wait = ms =>
-                new Promise(resolve => setTimeout(resolve, ms));
+            const requiresRebase = buildParts.some(
+                part => part.mode === 'rebase'
+            );
 
+            // The pinned trunk reference is relevant only when
+            // trunk customisations need to be rebased.
+            if (requiresRebase && !isTrunkBuild) {
+
+                await assertPinnedRef(trunk, trunkSha);
+            }
+
+            /**
+             * Validate the selected pull request.
+             *
+             * GitHub mergeability is informational only.
+             * The actual merge or rebase is performed locally
+             * against the pinned assembly and source commits.
+             */
             async function checkPull(part) {
 
-                for (let attempt = 1; attempt <= 6; attempt++) {
+                const { data: pr } =
+                    await github.rest.pulls.get({
+                        owner,
+                        repo,
+                        pull_number: part.number
+                    });
 
-                    const { data: pr } =
-                        await github.rest.pulls.get({
-                            owner,
-                            repo,
-                            pull_number: part.number
-                        });
+                if (pr.state !== 'open') {
 
-                    if (pr.state !== 'open') {
-                        return 'Pull request is no longer open';
-                    }
-
-                    if (!isBuildReady(pr)) {
-                        return 'Required build labels have changed';
-                    }
-
-                    if (pr.draft) {
-                        return 'Pull request is still a draft';
-                    }
-
-                    if (
-                        pr.head.sha !== part.sha ||
-                        pr.head.ref !== part.head ||
-                        pr.base.ref !== part.base
-                    ) {
-                        return 'Pull request changed during assembly preparation';
-                    }
-
-                    // Trunk customisations are rebased onto the stable assembly.
-                    // GitHub mergeability against trunk is not relevant here.
-                    if (part.mode === 'rebase') {
-                        part.rebase_base_sha = pr.base.sha;
-                    
-                        core.info(
-                            `PR #${part.number}: Trunk customisation selected for rebase`
-                        );
-                    
-                        core.info(
-                            `PR #${part.number}: Rebase base SHA: ${pr.base.sha}`
-                        );
-                    
-                        return null;
-                    }
-                    
-                    // Direct merges must target the recorded upstream base.
-                    if (pr.base.sha !== baseSha) {
-                        return 'Upstream base changed during assembly preparation';
-                    }
-                    
-                    if (pr.mergeable === true) {
-                        return null;
-                    }
-                    
-                    if (pr.mergeable === false) {
-                        return 'Pull request is not mergeable';
-                    }
-
-                    if (attempt < 6) {
-                        core.info(
-                            `Waiting for mergeability of #${part.number} ` +
-                            `(${attempt}/6)`
-                        );
-
-                        await wait(3000);
-                    }
+                    return 'Pull request is no longer open';
                 }
 
-                return 'Mergeability remains unknown';
+                if (!isBuildReady(pr)) {
+
+                    return 'Required build labels have changed';
+                }
+
+                if (pr.draft) {
+
+                    return 'Pull request is still a draft';
+                }
+
+                if (
+                    pr.head.sha !== part.sha ||
+                    pr.head.ref !== part.head ||
+                    pr.base.ref !== part.base
+                ) {
+
+                    return 'Pull request changed during assembly preparation';
+                }
+
+                const expectedBaseSha = part.mode === 'rebase'
+                    ? trunkSha
+                    : baseSha;
+
+                // Record PR metadata for diagnostics.
+                // Do not mistake this value for the actual
+                // current upstream branch reference.
+                part.pr_base_sha = pr.base.sha;
+                part.github_mergeable = pr.mergeable;
+
+                core.info(
+                    `PR #${part.number}: ${part.title}`
+                );
+
+                core.info(
+                    `PR source SHA: ${pr.head.sha}`
+                );
+
+                core.info(
+                    `PR metadata base SHA: ${pr.base.sha}`
+                );
+
+                core.info(
+                    `Pinned upstream SHA: ${expectedBaseSha}`
+                );
+
+                if (pr.base.sha !== expectedBaseSha) {
+
+                    core.warning(
+                        `PR #${part.number}: PR base SHA ${pr.base.sha} ` +
+                        `differs from pinned upstream SHA ${expectedBaseSha}. ` +
+                        'Mergeability will be verified locally.'
+                    );
+                }
+
+                if (part.mode === 'rebase') {
+
+                    core.info(
+                        `PR #${part.number}: Trunk customisation selected ` +
+                        'for local rebase'
+                    );
+
+                } else {
+
+                    core.info(
+                        `PR #${part.number}: Stable customisation selected ` +
+                        'for local merge'
+                    );
+                }
+
+                // GitHub calculates mergeability against the PR
+                // base, not against the progressively assembled
+                // customisation branch.
+                //
+                // Always let the actual local Git operation
+                // determine whether the customisation can be applied.
+                if (pr.mergeable === false) {
+
+                    core.warning(
+                        `PR #${part.number}: GitHub reports the PR as ` +
+                        'not mergeable. The local Git operation will ' +
+                        'determine whether the customisation can be applied.'
+                    );
+
+                } else if (pr.mergeable === null) {
+
+                    core.info(
+                        `PR #${part.number}: GitHub mergeability is unknown. ` +
+                        'Continuing with local verification.'
+                    );
+
+                } else {
+
+                    core.info(
+                        `PR #${part.number}: GitHub mergeability: ${pr.mergeable}`
+                    );
+                }
+
+                return null;
             }
 
             const plan = [];
@@ -488,10 +627,20 @@ jobs:
                 });
 
                 if (reason !== null) {
+
                     core.warning(
                         `#${part.number} ${part.head}: ${reason}`
                     );
                 }
+            }
+
+            // Ensure that the actual upstream references did not
+            // change while the assembly plan was being prepared.
+            await assertPinnedRef(stable, baseSha);
+
+            if (requiresRebase && !isTrunkBuild) {
+
+                await assertPinnedRef(trunk, trunkSha);
             }
 
             const planFile = path.join(
@@ -518,6 +667,7 @@ jobs:
                     { data: 'Branch', header: true },
                     { data: 'Mode', header: true },
                     { data: 'Source SHA', header: true },
+                    { data: 'PR base SHA', header: true },
                     { data: 'Status', header: true }
                 ],
                 ...plan.map(part => [
@@ -525,6 +675,7 @@ jobs:
                     part.head,
                     part.mode,
                     part.sha,
+                    part.pr_base_sha ?? 'Unknown',
                     part.ready ? 'Ready' : part.reason
                 ])
             ];
@@ -540,6 +691,7 @@ jobs:
 
       - name: Prepare local assembly branch
         id: createcustombranch
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -560,6 +712,7 @@ jobs:
 
       - name: Merge customisations
         id: custommerge
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -599,6 +752,8 @@ jobs:
               local prnr="$2"
               local title="$3"
 
+              # Merge the exact source commit into the current
+              # assembly instead of relying on GitHub mergeability.
               git merge \
                 --commit \
                 -m "Merge #$prnr $title" \
@@ -612,12 +767,13 @@ jobs:
               local fork_point
               local rebased_sha
 
-              # Identify the common history of the original
+              # Identify the common history of the pinned
               # trunk and the customisation source commit.
               fork_point=$(git merge-base \
                 "$TRUNK_SHA" \
                 "$source_sha") || return 1
 
+              echo "Pinned trunk SHA: $TRUNK_SHA"
               echo "Rebase fork point: $fork_point"
 
               # Rebase a detached checkout instead of modifying
@@ -656,11 +812,16 @@ jobs:
               mode=$(jq -r '.mode' <<< "$mergepull")
               ready=$(jq -r '.ready' <<< "$mergepull")
 
+              pr_base_sha=$(jq -r \
+                '.pr_base_sha // "unknown"' \
+                <<< "$mergepull")
+
               echo "::group::#$prnr $head ($mode) >>> $CUSTOM_BRANCH"
 
               echo "Source branch: $head"
               echo "Base branch: $base"
               echo "Source commit: $sha"
+              echo "PR metadata base SHA: $pr_base_sha"
 
               if [ "$ready" != "true" ]; then
 
@@ -704,6 +865,9 @@ jobs:
 
                   echo "::error::PR #$prnr changed during assembly"
 
+                  echo "Expected source SHA: $sha"
+                  echo "Fetched source SHA: $fetched_sha"
+
                   printf ':no_entry_sign: #%s %s — source SHA changed\n' \
                     "$prnr" "$head" \
                     >> "$GITHUB_STEP_SUMMARY"
@@ -736,12 +900,14 @@ jobs:
               else
 
                   echo "::error::Unknown assembly mode '$mode'"
+
                   merge_result=1
               fi
 
               if [ "$merge_result" -eq 0 ]; then
 
                   echo "Successfully processed PR #$prnr"
+                  echo "Current assembly SHA: $(git rev-parse HEAD)"
 
                   printf ':white_check_mark: #%s %s — %s\n' \
                     "$prnr" "$head" "$mode" \
@@ -768,6 +934,7 @@ jobs:
                   if ! rollback "$previous_sha"; then
 
                       echo "::error::Unable to restore assembly after failure"
+
                       exit 1
                   fi
               fi
@@ -790,18 +957,35 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [ "$failed" -gt 0 ]; then
+
               echo "::error::$failed customisations failed"
               echo "::error::Incomplete assembly will not be pushed"
+
               exit 1
           fi
 
           if [ -n "$(git status --porcelain)" ]; then
+
               echo "::error::Assembly working tree is not clean"
+
               git status --short
+
               exit 1
           fi
 
           ASSEMBLY_SHA=$(git rev-parse HEAD)
+
+          # The completed assembly must still contain the exact
+          # upstream base commit selected at checkout.
+          if ! git merge-base \
+              --is-ancestor \
+              "$BASE_SHA" \
+              "$ASSEMBLY_SHA"; then
+
+              echo "::error::Assembly does not contain the pinned upstream base"
+
+              exit 1
+          fi
 
           CUSTOMISATIONS=$(jq -c '
               map({
@@ -814,8 +998,10 @@ jobs:
               })
           ' "$PLAN_FILE")
 
-          echo "assembly_sha=$ASSEMBLY_SHA" >> "$GITHUB_OUTPUT"
-          echo "customisations=$CUSTOMISATIONS" >> "$GITHUB_OUTPUT"
+          {
+              echo "assembly_sha=$ASSEMBLY_SHA"
+              echo "customisations=$CUSTOMISATIONS"
+          } >> "$GITHUB_OUTPUT"
 
           echo "Assembly completed successfully"
           echo "Assembly SHA: $ASSEMBLY_SHA"
@@ -826,6 +1012,94 @@ jobs:
               echo "- Base commit: $BASE_SHA"
               echo "- Assembly commit: $ASSEMBLY_SHA"
               echo "- Customisations: $merged"
+              echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      ###
+      # Verify pinned upstream references.
+      #
+      # Check the actual remote Git references again after all
+      # customisations have been processed.
+      #
+      # Do not publish an assembly if its upstream base has
+      # changed while the workflow was running.
+      #
+
+      - name: Verify pinned upstream references
+        id: verify_upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PLAN_FILE="$RUNNER_TEMP/nmc-customisations.json"
+
+          function verify_remote_ref {
+              local branch="$1"
+              local expected_sha="$2"
+
+              local remote_ref="refs/heads/$branch"
+              local remote_result
+              local actual_sha
+
+              if ! remote_result=$(git ls-remote \
+                  --exit-code \
+                  --refs \
+                  origin \
+                  "$remote_ref"); then
+
+                  echo "::error::Unable to resolve upstream branch '$branch'"
+
+                  return 1
+              fi
+
+              actual_sha=$(printf '%s\n' "$remote_result" \
+                | awk -v ref="$remote_ref" '$2 == ref { print $1 }')
+
+              echo "Upstream branch: $branch"
+              echo "Expected SHA: $expected_sha"
+              echo "Actual SHA: $actual_sha"
+
+              if [ -z "$actual_sha" ]; then
+
+                  echo "::error::No commit SHA found for '$branch'"
+
+                  return 1
+              fi
+
+              if [ "$actual_sha" != "$expected_sha" ]; then
+
+                  echo "::error::Upstream branch '$branch' changed during assembly"
+                  echo "::error::Assembly will not be published. Restart the workflow."
+
+                  return 1
+              fi
+
+              echo "Upstream branch '$branch' is unchanged"
+          }
+
+          # Always verify the actual target branch.
+          verify_remote_ref \
+            "$TARGET_STABLE" \
+            "$BASE_SHA"
+
+          # Verify trunk only when it was used for rebasing.
+          if [ "$TARGET_TRUNK" != "$TARGET_STABLE" ] &&
+             jq -e 'any(.[]; .mode == "rebase")' \
+                "$PLAN_FILE" >/dev/null; then
+
+              verify_remote_ref \
+                "$TARGET_TRUNK" \
+                "$TRUNK_SHA"
+          fi
+
+          echo "Pinned upstream references successfully verified"
+
+          {
+              echo "## Upstream verification"
+              echo ""
+              echo "- Target branch: $TARGET_STABLE"
+              echo "- Base SHA: $BASE_SHA"
+              echo "- Result: Upstream references unchanged"
               echo ""
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -842,12 +1116,14 @@ jobs:
       - name: Push '${{ env.CUSTOM_BRANCH }}'
         id: pushcustomisation
         if: ${{ success() }}
+        shell: bash
         run: |
           set -euo pipefail
 
           if [ "$PUSH_RESULT" != "true" ]; then
 
               echo "Check-only build. Assembly will not be pushed."
+
               echo "pushed=false" >> "$GITHUB_OUTPUT"
 
               echo "Assembly push: disabled" \
