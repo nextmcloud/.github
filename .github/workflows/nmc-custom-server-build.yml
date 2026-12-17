@@ -354,7 +354,7 @@ jobs:
             > "$EXCLUDES_FILE"
 
           git ls-files \
-            --zero \
+            -z \
             --cached \
             --ignored \
             --exclude-from="$EXCLUDES_FILE" \
