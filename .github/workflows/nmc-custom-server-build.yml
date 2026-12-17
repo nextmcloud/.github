@@ -8,6 +8,9 @@
 # Frontend assets are compiled after all customisations have been merged.
 # The resulting patch includes compiled frontend assets and server changes.
 #
+# Compiled frontend assets use automatic text detection instead of
+# relying on the upstream binary diff attributes.
+#
 # A release is published only after the patch has been generated
 # and successfully validated.
 #
@@ -21,16 +24,29 @@ on:
         description: The Nextcloud stable upstream branch of enterprise release
         required: true
         type: string
+
       assembly:
         description: Name of the customisation branch holding the assembly
         required: true
         type: string
+
       tag:
         description: Tag to use for the release
         required: true
         type: string
+
       prerelease:
         description: Mark the package as pre-release
+        required: false
+        type: string
+
+      base_sha:
+        description: Exact upstream base commit returned by the assembly workflow
+        required: false
+        type: string
+
+      assembly_sha:
+        description: Exact assembly commit returned by the assembly workflow
         required: false
         type: string
 
@@ -42,6 +58,7 @@ env:
     /apps/**/src/**/*.js
     /core/src/**/*.js
     /dist/*.map
+    /dist/**/*.map
     /themes/example/
     /vendor-bin/
     /node_modules/
@@ -71,44 +88,134 @@ jobs:
   build-custom:
     runs-on: ubuntu-latest
 
+    permissions:
+      contents: write
+
     env:
       BUILD_USER: ${{ github.actor }}
       BUILD_EMAIL: ${{ github.actor }}@users.noreply.github.com
       BUILD_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       TARGET_STABLE: ${{ inputs.stable }}
       ASSEMBLY_BRANCH: ${{ inputs.assembly }}
       RELEASE_TAG: ${{ inputs.tag }}
 
+      EXPECTED_BASE_SHA: ${{ inputs.base_sha }}
+      EXPECTED_ASSEMBLY_SHA: ${{ inputs.assembly_sha }}
+
     steps:
+
+      ###
+      # Checkout and validate the assembly.
+      #
+      # Prefer the exact commit returned by the assembly workflow.
+      # Keep branch-based checkout for existing workflow callers.
+      #
+
       - name: Fetch custom assembly
         id: checkout_custom
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository }}
-          ref: ${{ inputs.assembly }}
+          ref: ${{ inputs.assembly_sha || inputs.assembly }}
           fetch-depth: 0
           token: ${{ env.BUILD_TOKEN }}
 
       - name: Determine release and base commits
         id: release_info
+        shell: bash
         run: |
+          set -euo pipefail
+
           git config user.name "$BUILD_USER"
           git config user.email "$BUILD_EMAIL"
 
+          git check-ref-format "refs/heads/$TARGET_STABLE"
+          git check-ref-format "refs/heads/$ASSEMBLY_BRANCH"
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+
           ASSEMBLY_SHA=$(git rev-parse HEAD)
 
-          git fetch origin \
-            "refs/heads/${TARGET_STABLE}:refs/remotes/origin/${TARGET_STABLE}"
+          # The exact base and assembly commits must either
+          # both be provided or both be omitted.
+          if [ -n "$EXPECTED_BASE_SHA" ] ||
+             [ -n "$EXPECTED_ASSEMBLY_SHA" ]; then
 
-          BASE_SHA=$(git merge-base \
-            "$ASSEMBLY_SHA" \
-            "refs/remotes/origin/${TARGET_STABLE}")
+              if [ -z "$EXPECTED_BASE_SHA" ] ||
+                 [ -z "$EXPECTED_ASSEMBLY_SHA" ]; then
 
-          echo "ASSEMBLY_SHA=$ASSEMBLY_SHA" >> "$GITHUB_ENV"
-          echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
+                  echo "::error::Both base_sha and assembly_sha must be provided"
 
-          echo "assembly_sha=$ASSEMBLY_SHA" >> "$GITHUB_OUTPUT"
-          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+                  exit 1
+              fi
+
+              if [[ ! "$EXPECTED_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] ||
+                 [[ ! "$EXPECTED_ASSEMBLY_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+
+                  echo "::error::Invalid commit SHA provided"
+
+                  exit 1
+              fi
+
+              if [ "$ASSEMBLY_SHA" != "$EXPECTED_ASSEMBLY_SHA" ]; then
+
+                  echo "::error::Checked-out assembly does not match expected commit"
+
+                  echo "Expected: $EXPECTED_ASSEMBLY_SHA"
+                  echo "Actual: $ASSEMBLY_SHA"
+
+                  exit 1
+              fi
+
+              BASE_SHA="$EXPECTED_BASE_SHA"
+
+              if ! git cat-file -e "$BASE_SHA^{commit}"; then
+
+                  echo "::error::Expected upstream base commit is not available"
+
+                  exit 1
+              fi
+
+              echo "Using exact commit SHAs from assembly workflow"
+
+          else
+
+              # Backwards compatibility for workflow callers that
+              # do not provide explicit base and assembly commits.
+              echo "::warning::No pinned commit SHAs provided. Using legacy branch-based base detection."
+
+              git fetch \
+                --no-tags \
+                origin \
+                "+refs/heads/${TARGET_STABLE}:refs/remotes/origin/${TARGET_STABLE}"
+
+              BASE_SHA=$(git merge-base \
+                "$ASSEMBLY_SHA" \
+                "refs/remotes/origin/${TARGET_STABLE}")
+
+          fi
+
+          # Ensure the assembly is based on the selected
+          # upstream commit.
+          if ! git merge-base \
+              --is-ancestor \
+              "$BASE_SHA" \
+              "$ASSEMBLY_SHA"; then
+
+              echo "::error::Assembly does not contain the expected upstream base"
+
+              exit 1
+          fi
+
+          {
+              echo "ASSEMBLY_SHA=$ASSEMBLY_SHA"
+              echo "BASE_SHA=$BASE_SHA"
+          } >> "$GITHUB_ENV"
+
+          {
+              echo "assembly_sha=$ASSEMBLY_SHA"
+              echo "base_sha=$BASE_SHA"
+          } >> "$GITHUB_OUTPUT"
 
           echo "Stable branch: $TARGET_STABLE"
           echo "Assembly branch: $ASSEMBLY_BRANCH"
@@ -120,7 +227,7 @@ jobs:
           git remote set-url --push origin http://no.such.host
 
       ###
-      # Frontend build
+      # Frontend build.
       #
       # Build after all customisations have been assembled.
       # This ensures that custom Vue, JavaScript and TypeScript
@@ -141,9 +248,12 @@ jobs:
           cache: npm
 
       - name: Set up npm ${{ steps.package-engines-versions.outputs.npmVersion }}
+        shell: bash
         env:
           NPM_VERSION: ${{ steps.package-engines-versions.outputs.npmVersion }}
         run: |
+          set -euo pipefail
+
           npm install -g "npm@$NPM_VERSION"
 
           echo "Node.js version:"
@@ -153,20 +263,33 @@ jobs:
           npm --version
 
       - name: Install npm dependencies
+        shell: bash
         run: |
+          set -euo pipefail
+
           npm ci
 
       - name: Build frontend assets
+        shell: bash
         run: |
+          set -euo pipefail
+
           npm run build
 
           if [ ! -d dist ]; then
+
               echo "::error::Frontend build did not generate a dist directory"
+
               exit 1
           fi
 
-          if ! find dist -type f -name '*.js' -print -quit | grep -q .; then
+          if ! find dist \
+              -type f \
+              -name '*.js' \
+              -print -quit | grep -q .; then
+
               echo "::error::No compiled JavaScript files found in dist"
+
               exit 1
           fi
 
@@ -177,7 +300,10 @@ jobs:
           git status --short --untracked-files=all -- dist/
 
       - name: Inspect generated frontend assets
+        shell: bash
         run: |
+          set -euo pipefail
+
           echo "::group::Tracked frontend assets"
           git ls-files -- dist/
           echo "::endgroup::"
@@ -187,16 +313,22 @@ jobs:
           echo "::endgroup::"
 
           echo "::group::Ignored frontend assets"
-          git ls-files --others --ignored \
-            --exclude-standard -- dist/
+          git ls-files \
+            --others \
+            --ignored \
+            --exclude-standard \
+            -- dist/
           echo "::endgroup::"
 
       ###
-      # Prepare release patch
+      # Prepare release patch.
       #
 
       - name: Stage customisations and generated assets
+        shell: bash
         run: |
+          set -euo pipefail
+
           # Stage regular customisations and build modifications.
           git add -A
 
@@ -208,34 +340,118 @@ jobs:
           git diff --cached --name-status -- dist/
 
       - name: Clean development and test files
+        shell: bash
         env:
           CUSTOM_EXCLUDES: |
             ${{ env.CUSTOM_SERVER_EXCLUDES }}
             ${{ env.CUSTOM_TEST_EXCLUDES }}
         run: |
+          set -euo pipefail
+
+          EXCLUDES_FILE="$RUNNER_TEMP/.distignore"
+
           printf '%s\n' "$CUSTOM_EXCLUDES" \
-            > "$RUNNER_TEMP/.distignore"
+            > "$EXCLUDES_FILE"
 
           git ls-files \
             --zero \
             --cached \
             --ignored \
-            --exclude-from="$RUNNER_TEMP/.distignore" \
+            --exclude-from="$EXCLUDES_FILE" \
             | xargs -0 -r git rm -f --ignore-unmatch --
 
           echo "Development and test files excluded"
 
-          echo "Remaining staged frontend assets:"
-          git diff --cached \
+          echo "::group::Remaining staged frontend assets"
+
+          git diff \
+            --cached \
             --name-status \
             --diff-filter=d \
             "$BASE_SHA" \
-            -- dist/
+            -- \
+            dist/ \
+            ':(exclude,glob)dist/**/*.map'
+
+          echo "::endgroup::"
+
+      ###
+      # Configure text diff for compiled frontend assets.
+      #
+      # Nextcloud marks compiled assets as binary in its
+      # upstream .gitattributes file:
+      #
+      #   /dist/* binary
+      #   /core/css/*.css* binary
+      #
+      # These attributes prevent Git from generating regular
+      # text patches even for valid JavaScript and CSS files.
+      #
+      # Override only the diff attribute locally in the
+      # temporary build repository.
+      #
+      # The !diff attribute restores automatic detection
+      # instead of forcing all files to be treated as text.
+      #
+      # Upstream repository attributes are not modified.
+      #
+
+      - name: Configure text diff for compiled frontend assets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ATTRIBUTES_FILE="$(git rev-parse --git-path info/attributes)"
+
+          mkdir -p "$(dirname "$ATTRIBUTES_FILE")"
+
+          cat >> "$ATTRIBUTES_FILE" <<'EOF'
+
+          # MagentaCLOUD release patch configuration
+          dist/**/*.js !diff
+          dist/**/*.js.map !diff
+          dist/**/*.js.license !diff
+          dist/**/*.mjs !diff
+          dist/**/*.mjs.map !diff
+          dist/**/*.mjs.license !diff
+          dist/**/*.css !diff
+          dist/**/*.css.map !diff
+          dist/**/*.css.license !diff
+          dist/**/*.json !diff
+          core/css/*.css !diff
+          core/css/*.css.map !diff
+          core/css/*.css.license !diff
+          EOF
+
+          echo "::group::Local Git attributes"
+
+          cat "$ATTRIBUTES_FILE"
+
+          git check-attr diff text merge -- \
+            dist/core-common.js \
+            dist/core-main.js \
+            dist/files-main.js
+
+          echo "::endgroup::"
+
+          echo "Frontend assets will use automatic text detection"
+
+      ###
+      # Check compatibility with the current deployment process.
+      #
+      # The existing deployment process uses text patches.
+      # Actual binary changes must not be silently included.
+      #
+      # Source maps and deleted files are excluded consistently
+      # from both validation and patch generation.
+      #
 
       - name: Check release patch compatibility
+        shell: bash
         run: |
-          # The existing deployment process uses a text patch.
-          # Do not silently include unsupported binary changes.
+          set -euo pipefail
+
+          NUMSTAT_FILE="$RUNNER_TEMP/patch-numstat.txt"
 
           git diff \
             --cached \
@@ -245,7 +461,16 @@ jobs:
             --no-textconv \
             --diff-filter=d \
             "$BASE_SHA" \
-            -- > "$RUNNER_TEMP/patch-numstat.txt"
+            -- \
+            . \
+            ':(exclude,glob)dist/**/*.map' \
+            > "$NUMSTAT_FILE"
+
+          echo "::group::Release patch changes"
+
+          cat "$NUMSTAT_FILE"
+
+          echo "::endgroup::"
 
           if awk '
             $1 == "-" && $2 == "-" {
@@ -255,21 +480,33 @@ jobs:
             END {
               exit !found
             }
-          ' "$RUNNER_TEMP/patch-numstat.txt"; then
+          ' "$NUMSTAT_FILE"; then
+
               echo "::error::Binary changes detected in release patch"
               echo "::error::Binary patch support must be verified with Operations"
+
               exit 1
           fi
 
-      - name: Generate custom server patch
-        run: |
-          PATCH_FILE="$RUNNER_TEMP/custom-server.patch"
+          echo "Release patch contains supported text changes only"
 
-          # Compare the staged build result against the upstream
-          # base commit without creating a temporary Git commit.
-          #
-          # Keep excluding deletions to preserve compatibility
-          # with the existing server deployment process.
+      ###
+      # Generate the custom server patch.
+      #
+      # Compare the staged build result against the exact
+      # upstream base commit without creating a temporary
+      # Git commit.
+      #
+      # Keep excluding deletions to preserve compatibility
+      # with the existing server deployment process.
+      #
+
+      - name: Generate custom server patch
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PATCH_FILE="$RUNNER_TEMP/custom-server.patch"
 
           git diff \
             --cached \
@@ -280,10 +517,15 @@ jobs:
             --no-textconv \
             --diff-filter=d \
             "$BASE_SHA" \
-            -- > "$PATCH_FILE"
+            -- \
+            . \
+            ':(exclude,glob)dist/**/*.map' \
+            > "$PATCH_FILE"
 
           if [ ! -s "$PATCH_FILE" ]; then
+
               echo "::error::Generated server patch is empty"
+
               exit 1
           fi
 
@@ -291,25 +533,39 @@ jobs:
           ls -lh "$PATCH_FILE"
 
           echo "::group::Release patch statistics"
+
           git apply --stat "$PATCH_FILE"
+
           echo "::endgroup::"
 
           echo "::group::Compiled frontend changes included in patch"
+
           git diff \
             --cached \
             --name-status \
             --diff-filter=d \
             "$BASE_SHA" \
-            -- dist/
+            -- \
+            dist/ \
+            ':(exclude,glob)dist/**/*.map'
+
           echo "::endgroup::"
 
+      ###
+      # Validate the generated server patch.
+      #
+      # Use a clean worktree of the exact upstream base commit.
+      # No release is published if the patch cannot be applied.
+      #
+
       - name: Validate custom server patch
+        shell: bash
         run: |
+          set -euo pipefail
+
           PATCH_FILE="$RUNNER_TEMP/custom-server.patch"
           VALIDATION_DIR="$RUNNER_TEMP/server-patch-validation"
 
-          # Validate against an unchanged checkout of the exact
-          # upstream base commit.
           git worktree add \
             --detach \
             "$VALIDATION_DIR" \
@@ -328,7 +584,10 @@ jobs:
           echo "Patch validation successful"
 
       - name: Compress patch and generate checksum
+        shell: bash
         run: |
+          set -euo pipefail
+
           gzip -n -9 -c \
             "$RUNNER_TEMP/custom-server.patch" \
             > "$RUNNER_TEMP/custom-server.patch.gz"
@@ -341,16 +600,20 @@ jobs:
           sha256sum --check custom-server.patch.gz.sha256
 
           echo "Release artefacts:"
+
           ls -lh \
             custom-server.patch.gz \
             custom-server.patch.gz.sha256
 
       ###
-      # Release metadata
+      # Release metadata.
       #
 
       - name: Generate build information
+        shell: bash
         run: |
+          set -euo pipefail
+
           NODE_VERSION=$(node --version)
           NPM_VERSION=$(npm --version)
 
@@ -387,7 +650,10 @@ jobs:
           cat "$RUNNER_TEMP/build-info.json"
 
       - name: Generate release notes
+        shell: bash
         run: |
+          set -euo pipefail
+
           PATCH_SHA256=$(cut -d ' ' -f 1 \
             "$RUNNER_TEMP/custom-server.patch.gz.sha256")
 
@@ -407,6 +673,9 @@ jobs:
           | npm | $(npm --version) |
           | Patch SHA256 | $PATCH_SHA256 |
           | Frontend build | Successful |
+          | Frontend diff handling | Automatic text detection |
+          | Source maps | Excluded |
+          | Binary patch compatibility | Verified |
           | Patch validation | Successful |
 
           ## Release artefacts
@@ -420,14 +689,17 @@ jobs:
           EOF
 
       ###
-      # Publish release
+      # Publish release.
       #
       # Create the release only after all build and validation
       # steps have completed successfully.
       #
 
       - name: Verify release tag does not exist
+        shell: bash
         run: |
+          set -euo pipefail
+
           if git ls-remote \
               --exit-code \
               --tags \
@@ -435,22 +707,29 @@ jobs:
               "refs/tags/$RELEASE_TAG" >/dev/null; then
 
               echo "::error::Release tag '$RELEASE_TAG' already exists"
+
               exit 1
 
           else
+
               result=$?
 
               if [ "$result" -ne 2 ]; then
+
                   echo "::error::Unable to verify release tag"
+
                   exit "$result"
               fi
           fi
 
       - name: Create and publish server release
+        shell: bash
         env:
           GH_TOKEN: ${{ env.BUILD_TOKEN }}
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
+          set -euo pipefail
+
           release_options=()
 
           if [ "$PRERELEASE" = "true" ]; then
@@ -468,7 +747,10 @@ jobs:
             "${release_options[@]}"
 
       - name: Write build summary
+        shell: bash
         run: |
+          set -euo pipefail
+
           cat "$RUNNER_TEMP/release-notes.md" \
             >> "$GITHUB_STEP_SUMMARY"
 
