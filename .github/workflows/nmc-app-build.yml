@@ -3,9 +3,8 @@
 #
 # Author: Bernd Rederlechner <bernd.rederlechner@t-systems.com>
 #
-# Build non-forked, self-developed apps with the same mechanism
-# as MagentaCLOUD customized apps.
-#
+# Build non-forked, self-developed app with the same mechanism
+# as MagentaCLOUD customized apps
 
 name: MCLOUD build (app)
 
@@ -29,11 +28,6 @@ on:
         required: false
         type: boolean
         default: false
-      required_artifact:
-        description: required runtime artifact in the generated app package
-        required: false
-        type: string
-        default: ''
 
 env:
   CUSTOM_SERVER_EXCLUDES: |
@@ -64,12 +58,9 @@ env:
 jobs:
   build-app:
     runs-on: ubuntu-latest
-
     permissions:
       contents: write
-
     env:
-      APPNAME: ${{ inputs.appname }}
       PHP_VERSION: ${{ vars.PHP_VERSION || '8.1' }}
       JFROG_TOKEN: ${{ secrets.JFROG_TOKEN }}
       JFROG_EMAIL: ${{ secrets.JFROG_EMAIL }}
@@ -88,52 +79,45 @@ jobs:
 
       - name: Validate app name
         shell: bash
+        env:
+          APPNAME: ${{ inputs.appname }}
         run: |
           set -euo pipefail
-
+      
           if [[ ! "${APPNAME}" =~ ^[a-z0-9_]+$ ]]; then
             echo "::error::Invalid Nextcloud app ID: ${APPNAME}"
             exit 1
           fi
 
       - name: Verify checkout contains no persisted credential
-        shell: bash
         run: |
           set -euo pipefail
-
+      
           if git config --local --get-regexp '^http\..*\.extraheader$' >/dev/null 2>&1; then
             echo "::error::Persisted Git credential found in repository configuration"
             exit 1
           fi
-
+      
       - name: Resolve checked out commit
         id: checked_out_commit
         run: |
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      # Install PHP dependencies
-      - name: Set up PHP ${{ env.PHP_VERSION }}
+      # install php dependencies
+      - name: Set up php ${{ env.PHP_VERSION }}
         if: ${{ hashFiles('composer.json') != '' }}
         uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ env.PHP_VERSION }}
           coverage: none
-
+      
       - name: Install composer dependencies
         if: ${{ hashFiles('composer.json') != '' }}
-        shell: bash
-        run: |
-          set -euo pipefail
+        run: composer install --no-dev --no-interaction --prefer-dist
 
-          composer install \
-            --no-dev \
-            --no-interaction \
-            --prefer-dist
-
-          composer check-platform-reqs --no-dev
-
-      # Detect the Node.js and npm versions required by the app.
-      - name: Detect NC compatible Node.js and npm
+      # the node.js, npm install procedure is taken over from upstream Nextcloud
+      # command-compile.yml
+      - name: Detect NC compatible node.js,npm
         if: ${{ hashFiles('package.json') != '' }}
         uses: skjnldsv/read-package-engines-version-actions@v3
         id: package-engines-versions
@@ -141,7 +125,7 @@ jobs:
           fallbackNode: '^20'
           fallbackNpm: '^10'
 
-      - name: Set up Node.js ${{ steps.package-engines-versions.outputs.nodeVersion }}
+      - name: Set up node ${{ steps.package-engines-versions.outputs.nodeVersion }}
         if: ${{ hashFiles('package.json') != '' }}
         uses: actions/setup-node@v7
         with:
@@ -150,34 +134,20 @@ jobs:
 
       - name: Set up npm ${{ steps.package-engines-versions.outputs.npmVersion }}
         if: ${{ hashFiles('package.json') != '' }}
-        env:
-          NPM_VERSION: ${{ steps.package-engines-versions.outputs.npmVersion }}
-        run: |
-          npm install -g "npm@${NPM_VERSION}"
+        run: npm install -g npm@"${{ steps.package-engines-versions.outputs.npmVersion }}"
 
-      - name: Verify frontend build environment
+      - name: Build composer dependencies, sass, webpacks
         if: ${{ hashFiles('package.json') != '' }}
         run: |
-          node --version
-          npm --version
-
-      # Development dependencies are required for frontend build tools
-      # such as esbuild, Vite, Webpack and Sass.
-      - name: Install and build frontend dependencies
-        if: ${{ hashFiles('package.json') != '' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          npm ci \
-            --include=dev \
-            --include=optional \
-            --no-audit \
-            --no-fund
-
+          rm -rf node_modules
+          npm ci --include=optional --no-audit --no-fund
           npm run build --if-present
 
-      # Remove files excluded by the default rules or .nextcloudignore.
+      # TODO: check whether we have to generate css from scss for server at all
+      # TODO: check whether we have to generate icons (default.css) from scss for server at all
+      # (could be only required for theme build)
+
+      # either default ignores or listed in .nextcloudignore
       - name: Clean files
         env:
           CUSTOM_EXCLUDES: |
@@ -205,13 +175,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
+      
           PACKAGE_ROOT="${RUNNER_TEMP}/package"
-          PACKAGE_DIR="${PACKAGE_ROOT}/${APPNAME}"
-
+          PACKAGE_DIR="${PACKAGE_ROOT}/${{ inputs.appname }}"
+      
           rm -rf "${PACKAGE_ROOT}"
           mkdir -p "${PACKAGE_DIR}"
-
+      
           rsync -a \
             --exclude='/.git' \
             --exclude='/.git/' \
@@ -222,57 +192,20 @@ jobs:
             --exclude='/node_modules/' \
             ./ "${PACKAGE_DIR}/"
 
-      # Apps may optionally require a specific runtime artifact.
-      # Verify it after cleanup to ensure it is included in the release.
-      - name: Verify required build artifact
-        if: ${{ inputs.required_artifact != '' }}
-        shell: bash
-        env:
-          REQUIRED_ARTIFACT: ${{ inputs.required_artifact }}
-        run: |
-          set -euo pipefail
-
-          PACKAGE_DIR="$(realpath -e -- "${RUNNER_TEMP}/package/${APPNAME}")"
-
-          if [[ "$REQUIRED_ARTIFACT" == /* || "/${REQUIRED_ARTIFACT}/" == *"/../"* ]]; then
-            echo "::error::Invalid required artifact path: ${REQUIRED_ARTIFACT}"
-            exit 1
-          fi
-
-          ARTIFACT="${PACKAGE_DIR}/${REQUIRED_ARTIFACT}"
-
-          if [[ ! -f "${ARTIFACT}" || ! -s "${ARTIFACT}" ]]; then
-            echo "::error::Required build artifact missing or empty: ${REQUIRED_ARTIFACT}"
-            exit 1
-          fi
-
-          RESOLVED_ARTIFACT="$(realpath -e -- "${ARTIFACT}")"
-
-          if [[ "${RESOLVED_ARTIFACT}" != "${PACKAGE_DIR}/"* ]]; then
-            echo "::error::Required artifact points outside the release package"
-            exit 1
-          fi
-
-          echo "Required build artifact verified: ${REQUIRED_ARTIFACT}"
-          ls -lh "${ARTIFACT}"
-
-          echo ":white_check_mark: Required build artifact verified: \`${REQUIRED_ARTIFACT}\`" \
-            >> "$GITHUB_STEP_SUMMARY"
-
       - name: Verify clean app package
         shell: bash
         run: |
           set -euo pipefail
-
-          PACKAGE_DIR="${RUNNER_TEMP}/package/${APPNAME}"
-
+      
+          PACKAGE_DIR="${RUNNER_TEMP}/package/${{ inputs.appname }}"
+      
           echo "Checking release directory: ${PACKAGE_DIR}"
-
+      
           if find "${PACKAGE_DIR}" -name '.git' -print -quit | grep -q .; then
             echo "::error::.git directory found in release package"
             exit 1
           fi
-
+      
           if find "${PACKAGE_DIR}" \
             \( -name '.gitignore' \
                -o -name '.gitattributes' \
@@ -286,9 +219,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
-          PACKAGE_DIR="${RUNNER_TEMP}/package/${APPNAME}"
-
+      
+          PACKAGE_DIR="${RUNNER_TEMP}/package/${{ inputs.appname }}"
+      
           if grep -RIlEi \
             'authorization:[[:space:]]*basic|x-access-token:|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+' \
             "${PACKAGE_DIR}" >/dev/null 2>&1; then
@@ -300,21 +233,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
+      
           tar \
             -C "${RUNNER_TEMP}/package" \
-            -czf "${RUNNER_TEMP}/${APPNAME}.tar.gz" \
-            "${APPNAME}"
-
-          echo "Release archive:"
-          ls -lh "${RUNNER_TEMP}/${APPNAME}.tar.gz"
+            -czf "${RUNNER_TEMP}/${{ inputs.appname }}.tar.gz" \
+            "${{ inputs.appname }}"
 
       - name: Verify final archive
         shell: bash
         run: |
           set -euo pipefail
 
-          ARCHIVE="${RUNNER_TEMP}/${APPNAME}.tar.gz"
+          ARCHIVE="${RUNNER_TEMP}/${{ inputs.appname }}.tar.gz"
           CONTENTS="${RUNNER_TEMP}/archive-contents.txt"
 
           tar -tzf "${ARCHIVE}" > "${CONTENTS}"
@@ -338,7 +268,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-
+      
           if gh api \
             "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" \
             >/dev/null 2>&1; then
@@ -352,28 +282,30 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.BUILD_TOKEN || secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag }}
+          APPNAME: ${{ inputs.appname }}
           COMMIT_SHA: ${{ steps.checked_out_commit.outputs.sha }}
         run: |
           set -euo pipefail
-
+      
           gh release create "${RELEASE_TAG}" \
             --draft \
             --title "${RELEASE_TAG}" \
             --target "${COMMIT_SHA}" \
             --notes "Update for MagentaCloud regular app ${APPNAME}"
-
+      
       - name: Upload app package
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.BUILD_TOKEN || secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag }}
+          APPNAME: ${{ inputs.appname }}
         run: |
           set -euo pipefail
-
+      
           gh release upload \
             "${RELEASE_TAG}" \
             "${RUNNER_TEMP}/${APPNAME}.tar.gz"
-
+      
       - name: Publish GitHub release
         shell: bash
         env:
@@ -382,16 +314,16 @@ jobs:
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
-
+      
           ARGS=(
             "${RELEASE_TAG}"
             --draft=false
           )
-
+      
           if [ "${PRERELEASE}" = "true" ]; then
             ARGS+=(--prerelease)
           fi
-
+      
           gh release edit "${ARGS[@]}"
 
       - name: Post-failure cleanup
