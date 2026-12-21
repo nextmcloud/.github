@@ -28,6 +28,10 @@ on:
         required: false
         type: boolean
         default: false
+      php_version:
+        description: PHP version to use for building the app
+        required: false
+        type: string
 
 env:
   CUSTOM_SERVER_EXCLUDES: |
@@ -61,7 +65,7 @@ jobs:
     permissions:
       contents: write
     env:
-      PHP_VERSION: ${{ vars.PHP_VERSION || '8.1' }}
+      PHP_VERSION: ${{ inputs.php_version || vars.PHP_VERSION || '8.3' }}
       JFROG_TOKEN: ${{ secrets.JFROG_TOKEN }}
       JFROG_EMAIL: ${{ secrets.JFROG_EMAIL }}
       npm_config_optional: true
