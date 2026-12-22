@@ -3,8 +3,8 @@
 #
 # Author: Bernd Rederlechner <bernd.rederlechner@t-systems.com>
 #
-# Build non-forked, self-developed app with the same mechanism
-# as MagentaCLOUD customized apps
+# Build non-forked, self-developed apps with the same mechanism
+# as MagentaCLOUD customized apps.
 
 name: MCLOUD build (app)
 
@@ -12,19 +12,19 @@ on:
   workflow_call:
     inputs:
       branch:
-        description: name of the (stable) branch to build app from
+        description: Name of the (stable) branch to build the app from
         required: false
         type: string
       appname:
-        description: name of the app to pack
+        description: Name of the app to package
         required: true
         type: string
       tag:
-        description: tag to use for the release
+        description: Tag to use for the release
         required: true
         type: string
       prerelease:
-        description: mark the package as pre-release
+        description: Mark the package as a pre-release
         required: false
         type: boolean
         default: false
@@ -39,6 +39,7 @@ env:
     /node_modules/
     /contribute/
     /config/
+    /coverage/
     /src/**/*.js
     /.devcontainer/
     /.github/
@@ -51,6 +52,10 @@ env:
     stylelint.*
     babel.*
     webpack.*
+    /vite.config.*
+    /vitest.config.*
+    /eslint.config.*
+    /tsconfig*.json
     krankerl.toml
 
   CUSTOM_TEST_EXCLUDES: |
@@ -62,12 +67,13 @@ env:
 jobs:
   build-app:
     runs-on: ubuntu-latest
+
     permissions:
       contents: write
+
     env:
+      APPNAME: ${{ inputs.appname }}
       PHP_VERSION: ${{ inputs.php_version || vars.PHP_VERSION || '8.3' }}
-      JFROG_TOKEN: ${{ secrets.JFROG_TOKEN }}
-      JFROG_EMAIL: ${{ secrets.JFROG_EMAIL }}
       npm_config_optional: true
 
     steps:
@@ -83,45 +89,55 @@ jobs:
 
       - name: Validate app name
         shell: bash
-        env:
-          APPNAME: ${{ inputs.appname }}
         run: |
           set -euo pipefail
-      
+
           if [[ ! "${APPNAME}" =~ ^[a-z0-9_]+$ ]]; then
             echo "::error::Invalid Nextcloud app ID: ${APPNAME}"
             exit 1
           fi
 
       - name: Verify checkout contains no persisted credential
+        shell: bash
         run: |
           set -euo pipefail
-      
+
           if git config --local --get-regexp '^http\..*\.extraheader$' >/dev/null 2>&1; then
             echo "::error::Persisted Git credential found in repository configuration"
             exit 1
           fi
-      
+
       - name: Resolve checked out commit
         id: checked_out_commit
+        shell: bash
         run: |
+          set -euo pipefail
+
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      # install php dependencies
-      - name: Set up php ${{ env.PHP_VERSION }}
+      # PHP dependencies
+
+      - name: Set up PHP ${{ env.PHP_VERSION }}
         if: ${{ hashFiles('composer.json') != '' }}
         uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ env.PHP_VERSION }}
           coverage: none
-      
-      - name: Install composer dependencies
-        if: ${{ hashFiles('composer.json') != '' }}
-        run: composer install --no-dev --no-interaction --prefer-dist
 
-      # the node.js, npm install procedure is taken over from upstream Nextcloud
-      # command-compile.yml
-      - name: Detect NC compatible node.js,npm
+      - name: Install Composer dependencies
+        if: ${{ hashFiles('composer.json') != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          composer install \
+            --no-dev \
+            --no-interaction \
+            --prefer-dist
+
+      # Frontend dependencies and production assets
+
+      - name: Detect Nextcloud-compatible Node.js and npm versions
         if: ${{ hashFiles('package.json') != '' }}
         uses: skjnldsv/read-package-engines-version-actions@v3
         id: package-engines-versions
@@ -129,30 +145,54 @@ jobs:
           fallbackNode: '^20'
           fallbackNpm: '^10'
 
-      - name: Set up node ${{ steps.package-engines-versions.outputs.nodeVersion }}
+      - name: Set up Node.js ${{ steps.package-engines-versions.outputs.nodeVersion }}
         if: ${{ hashFiles('package.json') != '' }}
         uses: actions/setup-node@v7
         with:
           node-version: ${{ steps.package-engines-versions.outputs.nodeVersion }}
-          cache: npm
+          # Do not cache dependencies from private npm registries
+          # in this privileged release workflow.
+          package-manager-cache: false
 
       - name: Set up npm ${{ steps.package-engines-versions.outputs.npmVersion }}
         if: ${{ hashFiles('package.json') != '' }}
-        run: npm install -g npm@"${{ steps.package-engines-versions.outputs.npmVersion }}"
-
-      - name: Build composer dependencies, sass, webpacks
-        if: ${{ hashFiles('package.json') != '' }}
+        shell: bash
+        env:
+          NPM_VERSION: ${{ steps.package-engines-versions.outputs.npmVersion }}
         run: |
-          rm -rf node_modules
-          npm ci --include=optional --no-audit --no-fund
+          set -euo pipefail
+
+          npm install -g "npm@${NPM_VERSION}"
+
+      - name: Show frontend runtime versions
+        if: ${{ hashFiles('package.json') != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          node --version
+          npm --version
+
+      - name: Install npm dependencies and build production assets
+        if: ${{ hashFiles('package.json') != '' }}
+        shell: bash
+        env:
+          JFROG_TOKEN: ${{ secrets.JFROG_TOKEN }}
+          JFROG_EMAIL: ${{ secrets.JFROG_EMAIL }}
+        run: |
+          set -euo pipefail
+
+          npm ci \
+            --include=optional \
+            --no-audit \
+            --no-fund
+
           npm run build --if-present
 
-      # TODO: check whether we have to generate css from scss for server at all
-      # TODO: check whether we have to generate icons (default.css) from scss for server at all
-      # (could be only required for theme build)
+      # Remove development files using the default exclusions
+      # and optional app-specific .nextcloudignore rules.
 
-      # either default ignores or listed in .nextcloudignore
-      - name: Clean files
+      - name: Clean development files
         env:
           CUSTOM_EXCLUDES: |
             ${{ env.CUSTOM_SERVER_EXCLUDES }}
@@ -174,18 +214,20 @@ jobs:
             --exclude-from="${RUNNER_TEMP}/.distignore" \
             | xargs -0 -r rm -f --
 
+      # Create the production package.
+
       - name: Create clean app package
         id: package_app
         shell: bash
         run: |
           set -euo pipefail
-      
+
           PACKAGE_ROOT="${RUNNER_TEMP}/package"
-          PACKAGE_DIR="${PACKAGE_ROOT}/${{ inputs.appname }}"
-      
+          PACKAGE_DIR="${PACKAGE_ROOT}/${APPNAME}"
+
           rm -rf "${PACKAGE_ROOT}"
           mkdir -p "${PACKAGE_DIR}"
-      
+
           rsync -a \
             --exclude='/.git' \
             --exclude='/.git/' \
@@ -200,16 +242,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-      
-          PACKAGE_DIR="${RUNNER_TEMP}/package/${{ inputs.appname }}"
-      
+
+          PACKAGE_DIR="${RUNNER_TEMP}/package/${APPNAME}"
+
           echo "Checking release directory: ${PACKAGE_DIR}"
-      
+
+          if [ ! -f "${PACKAGE_DIR}/appinfo/info.xml" ]; then
+            echo "::error::appinfo/info.xml is missing from the release package"
+            exit 1
+          fi
+
           if find "${PACKAGE_DIR}" -name '.git' -print -quit | grep -q .; then
             echo "::error::.git directory found in release package"
             exit 1
           fi
-      
+
           if find "${PACKAGE_DIR}" \
             \( -name '.gitignore' \
                -o -name '.gitattributes' \
@@ -223,9 +270,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-      
-          PACKAGE_DIR="${RUNNER_TEMP}/package/${{ inputs.appname }}"
-      
+
+          PACKAGE_DIR="${RUNNER_TEMP}/package/${APPNAME}"
+
           if grep -RIlEi \
             'authorization:[[:space:]]*basic|x-access-token:|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+' \
             "${PACKAGE_DIR}" >/dev/null 2>&1; then
@@ -237,18 +284,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-      
+
           tar \
             -C "${RUNNER_TEMP}/package" \
-            -czf "${RUNNER_TEMP}/${{ inputs.appname }}.tar.gz" \
-            "${{ inputs.appname }}"
+            -czf "${RUNNER_TEMP}/${APPNAME}.tar.gz" \
+            "${APPNAME}"
 
       - name: Verify final archive
         shell: bash
         run: |
           set -euo pipefail
 
-          ARCHIVE="${RUNNER_TEMP}/${{ inputs.appname }}.tar.gz"
+          ARCHIVE="${RUNNER_TEMP}/${APPNAME}.tar.gz"
           CONTENTS="${RUNNER_TEMP}/archive-contents.txt"
 
           tar -tzf "${ARCHIVE}" > "${CONTENTS}"
@@ -263,7 +310,16 @@ jobs:
             exit 1
           fi
 
+          if ! grep -Fxq "${APPNAME}/appinfo/info.xml" "${CONTENTS}"; then
+            echo "::error::appinfo/info.xml is missing from the final archive"
+            exit 1
+          fi
+
           echo "Release archive verification successful."
+          echo "Archive size: $(du -h "${ARCHIVE}" | cut -f1)"
+          echo "Archive entries: $(wc -l < "${CONTENTS}")"
+
+      # Create and publish the GitHub release.
 
       - name: Verify release tag does not exist
         shell: bash
@@ -272,7 +328,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-      
+
           if gh api \
             "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" \
             >/dev/null 2>&1; then
@@ -286,30 +342,28 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.BUILD_TOKEN || secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag }}
-          APPNAME: ${{ inputs.appname }}
           COMMIT_SHA: ${{ steps.checked_out_commit.outputs.sha }}
         run: |
           set -euo pipefail
-      
+
           gh release create "${RELEASE_TAG}" \
             --draft \
             --title "${RELEASE_TAG}" \
             --target "${COMMIT_SHA}" \
-            --notes "Update for MagentaCloud regular app ${APPNAME}"
-      
+            --notes "Update for MagentaCLOUD regular app ${APPNAME}"
+
       - name: Upload app package
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.BUILD_TOKEN || secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag }}
-          APPNAME: ${{ inputs.appname }}
         run: |
           set -euo pipefail
-      
+
           gh release upload \
             "${RELEASE_TAG}" \
             "${RUNNER_TEMP}/${APPNAME}.tar.gz"
-      
+
       - name: Publish GitHub release
         shell: bash
         env:
@@ -318,16 +372,16 @@ jobs:
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
-      
+
           ARGS=(
             "${RELEASE_TAG}"
             --draft=false
           )
-      
+
           if [ "${PRERELEASE}" = "true" ]; then
             ARGS+=(--prerelease)
           fi
-      
+
           gh release edit "${ARGS[@]}"
 
       - name: Post-failure cleanup
