@@ -229,12 +229,11 @@ jobs:
           mkdir -p "${PACKAGE_DIR}"
 
           rsync -a \
-            --exclude='/.git' \
-            --exclude='/.git/' \
+            --exclude='.git' \
+            --exclude='.gitignore' \
+            --exclude='.gitattributes' \
+            --exclude='.nextcloudignore' \
             --exclude='/.github/' \
-            --exclude='/.gitignore' \
-            --exclude='/.gitattributes' \
-            --exclude='/.nextcloudignore' \
             --exclude='/node_modules/' \
             ./ "${PACKAGE_DIR}/"
 
