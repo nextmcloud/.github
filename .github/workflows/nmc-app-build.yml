@@ -272,12 +272,26 @@ jobs:
 
           PACKAGE_DIR="${RUNNER_TEMP}/package/${APPNAME}"
 
-          if grep -RIlEi \
-            'authorization:[[:space:]]*basic|x-access-token:|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+' \
-            "${PACKAGE_DIR}" >/dev/null 2>&1; then
-            echo "::error::Potential GitHub credential found in release package"
+          if [ ! -d "${PACKAGE_DIR}" ]; then
+            echo "::error::Release package directory does not exist"
             exit 1
           fi
+
+          if grep -RIlEi \
+            'authorization:[[:space:]]*basic|x-access-token:|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+' \
+            "${PACKAGE_DIR}" >/dev/null; then
+            echo "::error::Potential GitHub credential found in release package"
+            exit 1
+          else
+            STATUS=$?
+
+            if [ "${STATUS}" -ne 1 ]; then
+              echo "::error::Credential scan failed with exit code ${STATUS}"
+              exit 1
+            fi
+          fi
+
+          echo "Credential scan passed."
 
       - name: Pack app version
         shell: bash
